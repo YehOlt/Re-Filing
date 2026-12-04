@@ -49,7 +49,7 @@ except ImportError:
     shell = shellcon = None
     COM_AVAILABLE = False
 
-VERSION = "0.3.9"
+VERSION = "0.4.0"
 APP_NAME = "Re-Filing"
 _RF_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
@@ -57,7 +57,7 @@ _RF_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "w
 # 取消只在扫描期间挂 Event；其他调用 hash/遍历的代码不受影响。
 _RF_SCAN = {"cancel": None, "done": False, "data": None,
             "changes": None, "error": "", "cancelled": False, "folder": "",
-            "recovered": 0, "remaining": [], "search_roots": []}
+            "recovered": 0, "similar": 0, "remaining": [], "search_roots": []}
 _RF_SCAN_PROGRESS = {"phase": "", "done": 0, "total": 0, "detail": "",
                      "target": "", "reason": "", "indeterminate": False}
 # 手工指定后的补充搜索：独立进度快照，复用后台线程 + after 轮询，不占扫描进度窗
@@ -2933,14 +2933,8 @@ def rf_find_portable(idx, path, key, size, old_hash, folder, extra_roots=None):
     return None
 
 
-def rf_recovery_index(folder, extra_roots=None, idx=None):
-    """为断链找回建立搜索范围索引：补充位置 + 默认位置（不含整个用户目录）。
-
-    默认位置 = 桌面/文档 + 云盘同步根；排除 %USERPROFILE% 整个用户目录，
-    避免 AppData 等海量小文件拖慢。所有位置合并后按文件名建一次索引。
-    """
-    if idx is None:
-        idx = rf_build_index(folder)
+def rf_default_roots():
+    """默认位置：桌面/文档 + 云盘同步根，不含整个用户目录（AppData 海量小文件）。"""
     roots = []
     prof = os.environ.get("USERPROFILE", "").strip() if os.name == "nt" else ""
     for sub in ("Desktop", "Documents"):
@@ -2952,8 +2946,19 @@ def rf_recovery_index(folder, extra_roots=None, idx=None):
             continue
         if root not in roots:
             roots.append(root)
-    seen = {os.path.normcase(r) for r in roots}
-    extra = []
+    return roots
+
+
+def rf_recovery_index(folder, extra_roots=None, idx=None):
+    """只为断链找回索引候选/手工位置（范围小、快）。
+
+    默认大盘不再预建索引（30 万文件名太慢）；确有登记 hash 且候选没命中时，
+    由 rf_search_default_by_hash 按需查。索引项仍是 (路径, is_default)，
+    这里只放项目位置，is_default 恒为 False。
+    """
+    if idx is None:
+        idx = rf_build_index(folder)
+    extra, seen = [], set()
     for raw in extra_roots or []:
         if not isinstance(raw, str) or not raw.strip():
             continue
@@ -2963,15 +2968,38 @@ def rf_recovery_index(folder, extra_roots=None, idx=None):
             seen.add(k)
             extra.append(d)
     name_index = {}
-    # 默认位置（桌面/文档/云盘根）里同名文件多，禁止靠文件名找回，只认登记 hash；
-    # 候选位置与手工补充位置是用户圈定的项目范围，同名可接受。
-    for is_default, group in ((True, roots), (False, extra)):
-        for cand in rf_walk_files(group, include_archive=False):
-            if rf_in_archive(cand, folder):
+    for cand in rf_walk_files(extra, include_archive=False):
+        if rf_in_archive(cand, folder):
+            continue
+        name_index.setdefault(os.path.basename(cand).lower(), []).append((cand, False))
+    return {"idx": idx, "names": name_index, "roots": list(extra)}
+
+
+def rf_search_default_by_hash(folder, name, digest, idx=None, size=None):
+    """按需在默认大盘查找：先按文件名粗筛，再校验 hash；只认登记 hash。
+
+    不建全量索引，遍历时只处理同名文件，比预建 30 万文件名索引快得多。
+    没有登记 hash 直接返回 None，避免同名误配。
+    """
+    if not digest:
+        return None
+    if idx is None:
+        idx = rf_build_index(folder)
+    low = name.lower()
+    for cand in rf_walk_files(rf_default_roots(), include_archive=False):
+        if os.path.basename(cand).lower() != low:
+            continue
+        if rf_in_archive(cand, folder):
+            continue
+        if size:
+            try:
+                if os.path.getsize(cand) != size:
+                    continue
+            except OSError:
                 continue
-            name_index.setdefault(os.path.basename(cand).lower(), []).append(
-                (cand, is_default))
-    return {"idx": idx, "names": name_index}
+        if rf_hash_cached(cand, idx) == digest:
+            return cand
+    return None
 
 
 def rf_extend_recovery_index(search, folder, roots, known_roots=None, progress=None):
@@ -3008,35 +3036,59 @@ def rf_extend_recovery_index(search, folder, roots, known_roots=None, progress=N
     return search, count
 
 
-def rf_try_recover_row(folder, row, search):
-    """用找回索引尝试找回单条断链行；成功就地更新行并返回 True。
+def rf_try_recover_row(folder, row, search, size=None):
+    """尝试找回单条断链行。返回 "renamed"（已找回）/ "similar"（相近待校验）/ None。
 
-    同名口径：默认位置只认该附件登记过的 hash（无登记则跳过，避免同名误配）；
-    候选/补充位置同名可接受。有登记 hash 时，两类位置都校验一致才认。
+    候选/手工位置：精确名命中即认（有登记 hash 则校验）；精确名没中、
+    未登记 hash 时按名称相近命中只标「待校验」，不改行数据，由用户在主界面决定。
+    默认大盘不预建索引，仅当候选没中且有登记 hash 时按需按名粗筛 + hash 校验。
     """
     name = row.get("attach") or os.path.basename(row.get("local") or "")
     if not name or name == "未命名":
-        return False
+        return None
     idx = search["idx"]
-    digest = idx["digests"].get(name.lower(), "")
-    hit = None
-    for cand, is_default in search["names"].get(name.lower(), []):
-        if is_default and not digest:
-            continue  # 大盘无登记 hash，不靠同名猜
+    digest = idx["digests"].get(name.lower(), "") or row.get("hash", "")
+    low = name.lower()
+    want_stem = os.path.splitext(name)[0]
+
+    # 1) 候选/手工位置：精确名
+    for cand, is_default in search["names"].get(low, []):
         if digest and rf_hash_cached(cand, idx) != digest:
-            continue  # 有登记 hash 一律校验，两类位置都不放行同名异内容
-        hit = cand
-        break
-    if not hit:
-        return False
+            continue
+        _apply_recovered(row, cand, idx, name)
+        return "renamed"
+
+    # 2) 候选/手工位置：相近名（仅未登记 hash），只标记不改数据
+    if not digest and len(want_stem) >= 2:
+        for key, entries in search["names"].items():
+            stem = os.path.splitext(key)[0]
+            if len(stem) < 2 or not (want_stem in stem or stem in want_stem):
+                continue
+            for cand, is_default in entries:
+                row["found"] = os.path.basename(cand)
+                row["similar_path"] = cand
+                row["similar"] = True
+                return "similar"
+
+    # 3) 默认大盘：只在有登记 hash 时按需查，不建全量索引
+    hit = rf_search_default_by_hash(folder, name, digest, idx, size=size)
+    if hit:
+        _apply_recovered(row, hit, idx, name)
+        return "renamed"
+    return None
+
+
+def _apply_recovered(row, cand, idx, name):
+    """确认找回：只用于精确命中且已校验的行。"""
     row["state"] = "renamed"
     row["status"] = rf_status_text("renamed")
-    row["found"] = os.path.basename(hit)
-    row["origin"] = hit
-    row["hash"] = rf_hash_cached(hit, idx)
+    row["found"] = os.path.basename(cand)
+    row.pop("similar", None)
+    row.pop("similar_path", None)
+    row["origin"] = cand
+    row["hash"] = rf_hash_cached(cand, idx)
     row["check"] = True
     row["target"] = "附件\\" + name
-    return True
 
 
 def rf_recover_broken_rows(folder, data, extra_roots=None, idx=None):
@@ -3047,6 +3099,7 @@ def rf_recover_broken_rows(folder, data, extra_roots=None, idx=None):
     """
     search = rf_recovery_index(folder, extra_roots, idx)
     recovered = 0
+    similar = 0
     remaining = []
     for item in data:
         if isinstance(item, dict):
@@ -3056,11 +3109,14 @@ def rf_recover_broken_rows(folder, data, extra_roots=None, idx=None):
         for row in rows:
             if row.get("state") != "broken":
                 continue
-            if rf_try_recover_row(folder, row, search):
+            result = rf_try_recover_row(folder, row, search)
+            if result == "renamed":
                 recovered += 1
-            else:
-                remaining.append((fname, row))
-    return recovered, remaining
+                continue
+            if result == "similar":
+                similar += 1
+            remaining.append((fname, row))
+    return recovered, similar, remaining
 
 
 def rf_ledger_check(folder, idx=None, extra_roots=None):
@@ -4295,6 +4351,8 @@ class RefilingApp:
         if state == "lan":
             return "局域网 · 仅复制" if row.get("check") else "局域网 · 当前不可访问"
         if state == "broken":
+            if row.get("similar"):
+                return "断链 · 名称相近待校验：" + str(row.get("found") or "")
             return "断链 · 双击修复"
         if state == "renamed":
             base = "源文件已改名 → " + row.get("found", "同 hash 文件")
@@ -5504,7 +5562,7 @@ class RefilingApp:
         _RF_SCAN.update({"cancel": cancel, "done": False, "data": None,
                          "changes": None, "error": "", "cancelled": False,
                          "folder": folder, "roots": list(merged),
-                         "rerun": False, "recovered": 0, "remaining": [],
+                         "rerun": False, "recovered": 0, "similar": 0, "remaining": [],
                          "search_roots": list(merged)})
         _RF_SCAN_PROGRESS.update({"phase": "准备扫描", "done": 0, "total": 0,
                                   "detail": "正在读取底稿文件夹…", "target": "",
@@ -5521,11 +5579,12 @@ class RefilingApp:
                 # D 规则：先找回一轮（候选 + 默认位置），再统计缺口
                 rf_scan_tick(phase="在候选位置找回断链源文件", indeterminate=True,
                              reason="只查找，不改动任何文件")
-                recovered, remaining = rf_recover_broken_rows(
+                recovered, similar, remaining = rf_recover_broken_rows(
                     folder, data, extra_roots=_RF_SCAN.get("roots"))
                 if cancel.is_set():
                     raise RFScanCancelled()
                 _RF_SCAN["recovered"] = recovered
+                _RF_SCAN["similar"] = similar
                 _RF_SCAN["remaining"] = [(fn, {"cell": r.get("cell") or "",
                                                 "attach": r.get("attach") or ""})
                                          for fn, r in remaining]
@@ -5791,8 +5850,11 @@ class RefilingApp:
         """
         remaining_rows = state.get("remaining_rows") or []
         recovered = state.get("recovered") or 0
+        similar = state.get("similar") or 0
         if recovered:
             self.log("本次在候选/默认位置找回断链源文件 %d 条（只做标记，未改盘）。" % recovered)
+        if similar:
+            self.log("候选位置发现 %d 条名称相近文件，仅标待校验、未自动改写；请在主界面核对后自行修复。" % similar)
         if not remaining_rows:
             return
 
@@ -5905,11 +5967,16 @@ class RefilingApp:
                 search, scanned = rf_extend_recovery_index(
                     base, folder, [new_root], known_roots=known, progress=tick)
                 hit = 0
+                similar = 0
                 for _fn, row in remaining_rows:
-                    if rf_try_recover_row(folder, row, search):
+                    result = rf_try_recover_row(folder, row, search)
+                    if result == "renamed":
                         hit += 1
+                    elif result == "similar":
+                        similar += 1
                 _RF_SUPP_PROGRESS["hit"] = hit
-                _RF_SUPP_PROGRESS["msg"] = "已查看 %d 个文件，找回 %d 条。" % (scanned, hit)
+                _RF_SUPP_PROGRESS["msg"] = ("已查看 %d 个文件，找回 %d 条；相近待校验 %d 条。"
+                                            % (scanned, hit, similar))
             except Exception as exc:
                 _RF_SUPP_PROGRESS["error"] = str(exc)
             finally:
@@ -5930,7 +5997,7 @@ class RefilingApp:
             self._scan_progress_win = None
         _RF_SCAN.update({"cancel": None, "done": False, "data": None,
                          "changes": None, "error": "", "cancelled": False, "folder": "",
-                         "roots": [], "rerun": False, "recovered": 0, "remaining": [],
+                         "roots": [], "rerun": False, "recovered": 0, "similar": 0, "remaining": [],
                          "remaining_rows": [], "search_index": None, "search_roots": []})
         _RF_SCAN_PROGRESS.update({"phase": "", "done": 0, "total": 0, "detail": "",
                                   "target": "", "reason": "", "indeterminate": False})

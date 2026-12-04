@@ -23,7 +23,7 @@ try:
 except ImportError:
     Image = ImageDraw = ImageTk = None
 
-VERSION = "0.0.12"
+VERSION = "0.0.13"
 APP_NAME = "Re-Filing"
 
 
@@ -1462,7 +1462,8 @@ def rf_ledger_row_status(folder, row, changes=None):
     """按台账判定一条已归集链接的当前状态，供清单显示外部源文件比对结果。
 
     返回 None 表示该行与台账无关（保留扫描判定）；否则返回
-    (status, state, check) 三元组。state 始终为 archived（不可重复归集）。
+    (status, state, check) 三元组。state 恒为 archived；源文件有变动时
+    check=True 开放勾选，供归集时同步，无变化仍不可勾选。
     """
     ledger = rf_ledger_load(folder)
     arch = os.path.basename(str(row.get("attach") or "").strip())
@@ -1482,14 +1483,26 @@ def rf_ledger_row_status(folder, row, changes=None):
             break
     kind = ch.get("kind") if ch else it.get("status", "")
     if kind == "replaced":
-        return ("外部内容已更新 · 附件已同步", "archived", False)
+        return ("外部内容已更新 · 待归集同步", "archived", True)
     if kind == "renamed":
-        return ("外部源文件已改名 → " + os.path.basename(ch.get("path", "")), "archived", False)
+        return ("外部源文件已改名 → " + os.path.basename(ch.get("path", "")) +
+                " · 待归集同步", "archived", True)
     if kind == "missing":
         return ("外部源文件已删除 · 附件副本保留", "archived", False)
     if it.get("status") == "missing":
         return ("外部源文件已删除 · 附件副本保留", "archived", False)
     return ("已归档 · 外部源文件一致", "archived", False)
+
+
+def verdict_pending(row):
+    """该已归档行是否处于「源文件变动待同步」状态。"""
+    return "待归集同步" in str(row.get("ledger_verdict", ""))
+
+
+def verdict_synced(row):
+    """同步完成后把待同步文案换成已同步文案。"""
+    text = str(row.get("ledger_verdict", ""))
+    return text.replace("待归集同步", "已同步到附件")
 
 
 def rf_ledger_register(folder, collect_result, idx=None):
@@ -2399,6 +2412,8 @@ class RefilingApp:
             return "格式异常"
         if state == "archived":
             verdict = row.get("ledger_verdict") or ""
+            if verdict_pending(row):
+                return "待同步"
             if verdict.startswith("外部内容已更新"):
                 return "已同步"
             if verdict.startswith("外部源文件已改名"):
@@ -3085,15 +3100,16 @@ class RefilingApp:
         self.open_preview()
 
     def _report_ledger_changes(self, folder, when):
+        # 扫描阶段只读检测，不写盘：真正同步放到用户点「归集勾选」之后
         try:
-            _ledger, changes, applied = rf_ledger_sync(folder)
+            _ledger, changes = rf_ledger_check(folder)
         except Exception as exc:
-            self.log("源文件记录同步失败：" + str(exc))
+            self.log("源文件记录检测失败：" + str(exc))
             return
         self._ledger_changes = changes
-        # 把台账比对结论写回清单行：内容变更、改名、外部删除、一致都直接显示
-        # 同时存 verdict 字段，供「处理结果」弹窗的 _summary_action/_short_status 读取
+        # 把台账比对结论写回清单行；源文件有变动的行开放勾选，供归集时同步
         marked = 0
+        pending = 0
         for _fname, rows in self.scan_files:
             for row in rows:
                 if row.get("state") != "archived":
@@ -3102,6 +3118,9 @@ class RefilingApp:
                 if verdict:
                     row["status"] = verdict[0]
                     row["ledger_verdict"] = verdict[0]
+                    row["check"] = bool(verdict[2])
+                    if verdict[2]:
+                        pending += 1
                     marked += 1
         counts = {}
         for ch in changes:
@@ -3116,10 +3135,9 @@ class RefilingApp:
                             ("missing", "外部源文件已删除 · 附件副本保留")):
             if counts.get(kind):
                 parts.append("%s %d 项" % (label, counts[kind]))
-        self.log("源文件记录：%s检测到 %s，已同步附件副本与外部信息。" %
-                 (when + "时", "，".join(parts)))
-        for line in applied:
-            self.log("源文件同步：" + line)
+        suffix = "，勾选后点「归集勾选」同步" if pending else ""
+        self.log("源文件记录：%s检测到 %s（仅检测，未改动附件）%s。" %
+                 (when + "时", "，".join(parts), suffix))
     def on_rollback(self):
         messagebox.showinfo(APP_NAME,
                             "本版暂不实装回溯；归集前备份保留在：\n\n" +
@@ -3205,9 +3223,6 @@ class RefilingApp:
             self._outline_btn(bar, text, cmd).pack(side="left", padx=(8, 2) if text == "全选" else 2,
                                                    pady=5)
         self._outline_btn(bar, "取消", win.destroy).pack(side="right", padx=(2, 8), pady=5)
-        self.collect_close_btn = self._accent_btn(bar, "\u25b6\u25b6  归集并关闭",
-                                                  self.on_collect_close)
-        self.collect_close_btn.pack(side="right", padx=2, pady=4)
         self.collect_btn = self._accent_btn(bar, "\u25b6  归集勾选", self.on_collect)
         self.collect_btn.pack(side="right", padx=2, pady=4)
 
@@ -3812,13 +3827,16 @@ class RefilingApp:
             return
         rows = self._checked_rows()
         n = len(rows)
+        sync_n = sum(1 for iid in rows if verdict_pending(self._row_state[iid]["row"]))
         rename_only = sum(1 for iid in rows
                           if self._row_state[iid]["row"]["state"] == "normal"
                           and self._row_state[iid]["row"].get("picked"))
+        parts = ["已选 %d 项" % n]
+        if sync_n:
+            parts.append("待同步 %d 项" % sync_n)
         if rename_only:
-            label.configure(text="已选 %d 项（其中仅改名 %d 项）" % (n, rename_only))
-        else:
-            label.configure(text="已选 %d 项" % n)
+            parts.append("仅改名 %d 项" % rename_only)
+        label.configure(text=" · ".join(parts))
 
     def select_all(self):
         for st in self._row_state.values():
@@ -3856,7 +3874,8 @@ class RefilingApp:
     def on_collect(self):
         checked = self._checked_rows()
         if not checked:
-            messagebox.showinfo(APP_NAME, "请先勾选要归集的链接。", parent=self.preview_window)
+            messagebox.showinfo(APP_NAME, "请先勾选要归集的链接或需同步的变动。",
+                                parent=self.preview_window)
             return
         folder = getattr(self, "_scan_folder", None)
         data = getattr(self, "_scan_data", None)
@@ -3864,10 +3883,14 @@ class RefilingApp:
             messagebox.showinfo(APP_NAME, "没有可归集的真实底稿。\n请先用「扫描链接」选择底稿文件夹。",
                                 parent=self.preview_window)
             return
+        # 勾选行分两类：已归档变动行覆盖附件副本+写history+更新台账（replaced）；其余行走归集复制
+        sync_rows = []
         picked = {}
         for iid in checked:
-            st = self._row_state[iid]
-            row = st["row"]
+            row = self._row_state[iid]["row"]
+            if row.get("state") == "archived" and verdict_pending(row):
+                sync_rows.append(row)
+                continue
             for fname, rows in self.scan_files:
                 for idx, rr in enumerate(rows):
                     if rr is row:
@@ -3878,53 +3901,71 @@ class RefilingApp:
                             "custom": row.get("custom", ""),
                         }
                         break
-        try:
-            _ledger, _changes, applied = rf_ledger_sync(folder)
-            for line in applied:
-                self.log("源文件同步：" + line)
-            result = rf_collect(folder, data, picked, self.rename_scope_var.get())
-            rf_ledger_register(folder, result)
-        except Exception as exc:
-            self.log("归集失败：" + str(exc))
-            messagebox.showerror(APP_NAME, "归集失败：\n" + str(exc), parent=self.preview_window)
+        notes = []
+        # 第一类：源文件有变动的已归档行——真正覆盖副本、写 history、更新台账
+        if sync_rows:
+            try:
+                _ledger, _changes, applied = rf_ledger_sync(folder)
+                for line in applied:
+                    self.log("源文件同步：" + line)
+                for row in sync_rows:
+                    row["status"] = row["ledger_verdict"] = verdict_synced(row)
+                    row["check"] = False
+                notes.append("同步 %d 项" % len(sync_rows))
+            except Exception as exc:
+                self.log("同步失败：" + str(exc))
+                messagebox.showerror(APP_NAME, "同步失败：\n" + str(exc), parent=self.preview_window)
+                return
+        # 第二类：普通归集行
+        result = None
+        if picked:
+            try:
+                result = rf_collect(folder, data, picked, self.rename_scope_var.get())
+                rf_ledger_register(folder, result)
+            except Exception as exc:
+                self.log("归集失败：" + str(exc))
+                messagebox.showerror(APP_NAME, "归集失败：\n" + str(exc), parent=self.preview_window)
+                return
+            if result["selected"]:
+                notes.append("归集 %d 项" % result["selected"])
+                self.log("归集完成：归集 %d 项，实际复制 %d 份，改写 %d 份底稿。" %
+                         (result["selected"], result["copied"], len(result["rewritten"])))
+                if result["problems"]:
+                    self.log("校验发现 %d 处问题：" % len(result["problems"]))
+                    for item in result["problems"]:
+                        self.log("  " + str(item))
+                else:
+                    self.log("校验通过：底稿 ZIP 部件完好，归档目标存在。")
+                for (fname, idx), upd in result["updates"].items():
+                    for f in data:
+                        if f["file"] == fname and idx < len(f["rows"]):
+                            f["rows"][idx]["status"] = upd["status"]
+                for fname, rows in self.scan_files:
+                    for f in data:
+                        if f["file"] == fname:
+                            for i, rr in enumerate(f["rows"]):
+                                if i < len(rows):
+                                    rows[i]["status"] = rr["status"]
+                self.log("附件目录：" + result["attach"])
+                self.log("备份目录：" + result["history"])
+                for item in result["renamed_sources"]:
+                    self.log("源文件改名：" + item["src"] + " → " + item["result"])
+            else:
+                self.log("勾选链接中没有可归集的真实文件。")
+        if not notes:
+            messagebox.showinfo(APP_NAME, "勾选链接中没有可执行的操作。", parent=self.preview_window)
             return
-        if not result["selected"]:
-            messagebox.showinfo(APP_NAME, "勾选链接中没有可归集的真实文件。", parent=self.preview_window)
-            return
-        self.log("归集完成：归集 %d 项，实际复制 %d 份，改写 %d 份底稿。" %
-                 (result["selected"], result["copied"], len(result["rewritten"])))
-        if result["problems"]:
-            self.log("校验发现 %d 处问题：" % len(result["problems"]))
-            for item in result["problems"]:
-                self.log("  " + str(item))
-        else:
-            self.log("校验通过：底稿 ZIP 部件完好，归档目标存在。")
-        for (fname, idx), upd in result["updates"].items():
-            for f in data:
-                if f["file"] == fname and idx < len(f["rows"]):
-                    f["rows"][idx]["status"] = upd["status"]
-        for fname, rows in self.scan_files:
-            for f in data:
-                if f["file"] == fname:
-                    for i, rr in enumerate(f["rows"]):
-                        if i < len(rows):
-                            rows[i]["status"] = rr["status"]
-        self._populate_rows()
+        # 归集/同步完成后回到主界面处理结果
         self.show_summary()
-        self.log("附件目录：" + result["attach"])
-        self.log("备份目录：" + result["history"])
-        for item in result["renamed_sources"]:
-            self.log("源文件改名：" + item["src"] + " → " + item["result"])
-        extra = ""
-        if result["problems"]:
-            extra = "\n\n校验发现 %d 处问题，详见日志。" % len(result["problems"])
-        messagebox.showinfo(APP_NAME,
-                            "归集完成\n归集 %d 项 / 实际复制 %d 份 / 改写 %d 份底稿\n\n附件：%s\n备份：%s%s" %
-                            (result["selected"], result["copied"], len(result["rewritten"]),
-                             result["attach"], result["history"], extra),
-                            parent=self.preview_window)
-    def on_collect_close(self):
-        self.on_collect()
+        win = self.preview_window
+        self.preview_window = None
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+        messagebox.showinfo(APP_NAME, "完成：\n%s\n\n处理结果已返回主界面。" % " / ".join(notes),
+                            parent=self.root)
 
 
 def main():

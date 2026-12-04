@@ -23,7 +23,7 @@ try:
 except ImportError:
     Image = ImageDraw = ImageTk = None
 
-VERSION = "0.0.9"
+VERSION = "0.0.10"
 APP_NAME = "Re-Filing"
 
 
@@ -1294,6 +1294,40 @@ def rf_ledger_sync(folder, idx=None):
     return ledger, changes, applied
 
 
+def rf_ledger_row_status(folder, row, changes=None):
+    """按台账判定一条已归集链接的当前状态，供清单显示外部源文件比对结果。
+
+    返回 None 表示该行与台账无关（保留扫描判定）；否则返回
+    (status, state, check) 三元组。state 始终为 archived（不可重复归集）。
+    """
+    ledger = rf_ledger_load(folder)
+    arch = os.path.basename(str(row.get("attach") or "").strip())
+    if not arch:
+        return None
+    items = []
+    for it in ledger["items"]:
+        if os.path.basename(str(it.get("arch") or "")) == arch:
+            items.append(it)
+    if not items:
+        return None
+    it = items[0]
+    ch = None
+    for c in changes or []:
+        if os.path.basename(str(c.get("arch") or "")) == arch:
+            ch = c
+            break
+    kind = ch.get("kind") if ch else it.get("status", "")
+    if kind == "replaced":
+        return ("外部内容已更新 · 附件已同步", "archived", False)
+    if kind == "renamed":
+        return ("外部源文件已改名 → " + os.path.basename(ch.get("path", "")), "archived", False)
+    if kind == "missing":
+        return ("外部源文件已删除 · 附件副本保留", "archived", False)
+    if it.get("status") == "missing":
+        return ("外部源文件已删除 · 附件副本保留", "archived", False)
+    return ("已归档 · 外部源文件一致", "archived", False)
+
+
 def rf_ledger_register(folder, collect_result, idx=None):
     """归集后登记或更新台账条目。"""
     ledger = rf_ledger_load(folder)
@@ -2260,7 +2294,7 @@ class RefilingApp:
                 "attach": len({r["attach"] for r in rows if r.get("check")}),
                 "broken": sum(1 for r in rows if r["state"] in ("broken", "renamed")),
                 "lan": sum(1 for r in rows if r["state"] == "lan"),
-                "done": sum(1 for r in rows if r["state"] == "ok"),
+                "done": sum(1 for r in rows if r["state"] == "archived"),
             }
         for key, (lbl, label) in self.stat_labels.items():
             lbl.configure(text="%s %s" % (label, stats.get(key, "—")))
@@ -2729,9 +2763,21 @@ class RefilingApp:
             self.log("源文件记录同步失败：" + str(exc))
             return
         self._ledger_changes = changes
+        # 把台账比对结论写回清单行：内容变更、改名、外部删除、一致都直接显示
+        marked = 0
+        for _fname, rows in self.scan_files:
+            for row in rows:
+                if row.get("state") != "archived":
+                    continue
+                verdict = rf_ledger_row_status(folder, row, changes)
+                if verdict:
+                    row["status"] = verdict[0]
+                    marked += 1
         counts = {}
         for ch in changes:
             counts[ch["kind"]] = counts.get(ch["kind"], 0) + 1
+        if marked:
+            self.log("清单状态：%d 条已归集链接已标注外部源文件比对结果。" % marked)
         if not changes:
             self.log("源文件记录：%s未发现源文件变更。" % (when + "时"))
             return

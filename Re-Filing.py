@@ -51,7 +51,7 @@ except ImportError:
     shell = shellcon = None
     COM_AVAILABLE = False
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 APP_NAME = "Re-Filing"
 _RF_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
@@ -628,6 +628,26 @@ _OBJID_NATIVEOM = -16
 _IID_IDISPATCH = comtypes.GUID("{00020400-0000-0000-C000-000000000046}") if comtypes else None
 _oleacc = ctypes.windll.oleacc if sys.platform == "win32" else None
 _user32 = ctypes.windll.user32 if sys.platform == "win32" else None
+
+# 单实例唤起：第二个实例广播此消息后静默退出，由首个实例把窗口提到前台。
+_RF_WM_SHOW = 0x0400 + 78
+_GWLP_WNDPROC = -4
+_RF_SHOW_Q = queue.Queue()
+_LRESULT = ctypes.c_ssize_t
+_WNDPROC = ctypes.WINFUNCTYPE(_LRESULT, wintypes.HWND, wintypes.UINT,
+                              wintypes.WPARAM, wintypes.LPARAM)
+if _user32:
+    _user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+    _user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int,
+                                         ctypes.c_ssize_t]
+    _user32.CallWindowProcW.argtypes = [ctypes.c_ssize_t, wintypes.HWND,
+                                        wintypes.UINT, wintypes.WPARAM,
+                                        wintypes.LPARAM]
+    _user32.CallWindowProcW.restype = ctypes.c_ssize_t
+    _user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                     wintypes.WPARAM, wintypes.LPARAM]
+
 if _oleacc and comtypes:
     _oleacc.AccessibleObjectFromWindow.argtypes = [
         wintypes.HWND, wintypes.DWORD, ctypes.POINTER(comtypes.GUID),
@@ -779,6 +799,40 @@ def rf_rels_part_for(part):
     return (d + "/_rels/" if d else "_rels/") + base + ".rels"
 
 
+def rf_shared_strings(z):
+    """读 xlsx 共享字符串表；缺失或异常返回空表。"""
+    try:
+        txt = rf_part_text(z, "xl/sharedStrings.xml", True)
+    except (KeyError, OSError, ValueError):
+        return []
+    return [html.unescape("".join(re.findall(r"<t\b[^>]*>(.*?)</t>", si, re.S)))
+            for si in re.findall(r"<si>(.*?)</si>", txt, re.S)]
+
+
+def rf_cell_display_text(txt, ref, shared):
+    """按单元格引用读当前显示文本：共享字符串 / 内联串 / 直写值。"""
+    if not ref:
+        return ""
+    m = re.search(r'<c\b[^>]*\br=["\']%s["\'][^>]*>(.*?)</c>' % re.escape(ref), txt, re.S)
+    if not m:
+        return ""
+    cell, body = m.group(0), m.group(1)
+    if re.search(r'\bt=["\']s["\']', cell) and shared:
+        v = re.search(r"<v>\s*(\d+)\s*</v>", body)
+        if v:
+            idx = int(v.group(1))
+            if 0 <= idx < len(shared):
+                return shared[idx]
+    if re.search(r'\bt=["\']inlineStr["\']', cell):
+        ts = re.findall(r"<t\b[^>]*>(.*?)</t>", body, re.S)
+        return html.unescape("".join(ts)).strip() if ts else ""
+    t = re.search(r"<t\b[^>]*>(.*?)</t>", body, re.S)
+    if t:
+        return html.unescape(re.sub(r"<[^>]+>", "", t.group(1))).strip()
+    v = re.search(r"<v>(.*?)</v>", body, re.S)
+    return html.unescape(v.group(1)).strip() if v else ""
+
+
 def rf_rels_target_map(z):
     mp = {}
     for name in z.namelist():
@@ -836,7 +890,7 @@ def rf_near_ref(txt, pos):
     return cells[-1] if cells else ""
 
 
-def rf_hyperlinks_from_xml(txt):
+def rf_hyperlinks_from_xml(txt, shared=None):
     out = []
     for m in re.finditer(r"<(w:hyperlink|hyperlink)\b([^>]*)>(.*?)</\1>", txt, re.S):
         attrs, inner = m.group(2), m.group(3)
@@ -855,8 +909,13 @@ def rf_hyperlinks_from_xml(txt):
         anchor = re.search(r'(?:w:anchor|location)=["\']([^"\']+)', attrs)
         ref = re.search(r'\bref=["\']([^"\']+)', attrs)
         disp = re.search(r'\bdisplay=["\']([^"\']+)', attrs)
+        shown = html.unescape(disp.group(1)) if disp else ""
+        if m.group(1) == "hyperlink" and ref and rid:
+            cell_text = rf_cell_display_text(txt, ref.group(1), shared)
+            if cell_text:
+                shown = cell_text
         out.append({"rid": rid.group(1) if rid else None,
-                    "disp": html.unescape(disp.group(1)) if disp else "",
+                    "disp": shown,
                     "kind": "internal" if anchor else ("rel" if rid else "skip"),
                     "raw": None, "ref": ref.group(1) if ref else "",
                     "disp_anchor": {"kind": "xrel", "ref": ref.group(1)} if ref.group(1) else None})
@@ -1160,6 +1219,117 @@ def rf_cell_ref(fname, row):
     return str(row.get("ref_key") or "—")
 
 
+def rf_ledger_display(ledger, refs, fallback=""):
+    """按台账引用顺序取归档时显示名称；缺的用附件名回退。"""
+    found = {}
+    for doc in (ledger or {}).get("docs", []):
+        for c in doc.get("cells", []):
+            at = str(c.get("at") or "")
+            disp = str(c.get("display") or "")
+            if at and disp and at not in found:
+                found[at] = disp
+    names = [found.get(ref) or fallback or "" for ref in refs or []]
+    return "、".join(names) if names else (fallback or "")
+
+
+def rf_current_display_map(folder, refs):
+    """从当前底稿重读台账引用的显示文字：{完整引用: 当前显示名}。"""
+    want = {}
+    for ref in refs or []:
+        parts = str(ref).split("!")
+        if len(parts) >= 3:
+            want.setdefault(parts[0].lower(), set()).add("!".join(parts[1:]))
+    if not want:
+        return {}
+    files = {}
+    for root, dirs, names in os.walk(folder):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and d != ARCHIVE_DIR]
+        for n in names:
+            low = n.lower()
+            if low in want and os.path.splitext(n)[1].lower() in OFFICE_EXT:
+                files.setdefault(low, os.path.join(root, n))
+    out = {}
+    for low, short_refs in want.items():
+        path = files.get(low)
+        if not path:
+            continue
+        try:
+            with zipfile.ZipFile(path) as z:
+                sheet_map = rf_sheet_name_map(z)
+                shared = rf_shared_strings(z)
+                for part in z.namelist():
+                    if not part.endswith(".xml") or part.endswith(".rels"):
+                        continue
+                    txt = rf_part_text(z, part, True)
+                    links = rf_hyperlinks_from_xml(txt, shared)
+                    if not links:
+                        continue
+                    sheet = rf_sheet_name(sheet_map, part) or ""
+                    for link in links:
+                        cell = link.get("ref") or ""
+                        disp = str(link.get("disp") or "").strip()
+                        if not cell or not disp:
+                            continue
+                        short = ("%s!%s" % (sheet, cell)) if sheet else cell
+                        if short in short_refs:
+                            out["%s!%s" % (os.path.basename(path), short)] = disp
+        except (zipfile.BadZipFile, OSError, KeyError, ValueError):
+            continue
+    return out
+
+
+def rf_ledger_refresh_display(ledger, current):
+    """把当前底稿上的显示文字写回台账 cells，供后续版本读取。"""
+    if not current:
+        return
+    for doc in (ledger or {}).get("docs", []):
+        for c in doc.get("cells", []):
+            at = str(c.get("at") or "")
+            if at in current:
+                c["display"] = current[at]
+
+
+def rf_merge_cell_display(cell, disp, mark=False):
+    """按位置把显示名称并入底稿位置；显示名自带顿号时不误切、不丢失。"""
+    if not cell:
+        return disp
+    if not disp:
+        return cell
+    wrap = (lambda d: "\x01" + d + "\x02") if mark else (lambda d: d)
+    cells = [x for x in cell.split("、") if x]
+    if len(cells) == 1:
+        return "%s %s" % (cell, wrap(disp))
+    disps = [x for x in disp.split("、") if x]
+    if len(cells) == len(disps):
+        return "、".join("%s %s" % (c, wrap(d)) for c, d in zip(cells, disps))
+    # 段数不符多因显示名内含顿号：整串附到末位，至少不丢显示名
+    return "、".join(cells[:-1] + ["%s %s" % (cells[-1], wrap(disp))])
+
+
+def rf_color_segments(line):
+    """把位置行拆成 (文本, 标签) 段；内部标记包住显示名，其余为正文。"""
+    out, pos = [], 0
+    while pos < len(line):
+        a = line.find("\x01", pos)
+        if a < 0:
+            out.append((line[pos:], None))
+            break
+        if a > pos:
+            out.append((line[pos:a], None))
+        b = line.find("\x02", a + 1)
+        if b < 0:
+            out.append((line[a:], None))
+            break
+        out.append((line[a + 1:b], "dispname"))
+        pos = b + 1
+    return out
+
+
+def rf_is_link_line(s):
+    """位置行只认前缀，带不带内部标记都算，避免标题改动后漏判。"""
+    return s.startswith("超链接位置及")
+
+
 def rf_row_actionable(row):
     """行是否开放勾选与命名：可归集行照旧，已归档行也开放（用于改归档名）。"""
     return bool(row.get("check", False)) or row.get("state") == "archived"
@@ -1400,12 +1570,13 @@ def rf_scan_one(path, root_folder, index=None):
     with zipfile.ZipFile(path) as z:
         target_map = rf_rels_target_map(z)
         sheet_map = rf_sheet_name_map(z)
+        shared = rf_shared_strings(z)
         for part in z.namelist():
             if not part.endswith(".xml") or part.endswith(".rels"):
                 continue
             _rf_trace("SCAN_PART", f=os.path.basename(path), p=part)
             txt = rf_part_text(z, part, True)
-            links = rf_hyperlinks_from_xml(txt)
+            links = rf_hyperlinks_from_xml(txt, shared)
             if not links:
                 continue
             seq = 0
@@ -1773,8 +1944,8 @@ def rf_history_digest(oplog_text):
     return "\n".join(reversed(entries)) if entries else "（尚无归档操作记录）"
 
 
-def rf_history_raw(oplog_text):
-    """把 auditlog.jsonl 渲染成人话全文，供「原始记录」页只读展示。
+def rf_history_raw(oplog_text, mark_display=False):
+    """把 auditlog.jsonl 渲染成人话全文，供「操作记录明细」页只读展示。
     每条记录的字段全部显示，含写入工具、版本与更替时间。"""
     blocks = []
     for rec in rf_history_records(oplog_text):
@@ -1788,9 +1959,12 @@ def rf_history_raw(oplog_text):
         lines = ["%s　%s　%s" % (when, action, ver_text)]
         lines.append("　写入工具：%s" % str(rec.get("tool") or "未标注"))
         lines.append("　操作者：%s" % str(rec.get("by") or "未知用户"))
-        for label, key in (("底稿位置", "cell"), ("归档时显示名称", "display"),
-                           ("附件名称", "arch"), ("源文件", "src")):
-            v = str(rec.get(key, ""))
+        cell_text = rf_merge_cell_display(str(rec.get("cell", "")),
+                                          str(rec.get("display", "")), mark=mark_display)
+        link_label = "超链接位置及" + ("\x01显示名称\x02" if mark_display else "显示名称")
+        for label, v in ((link_label, cell_text),
+                         ("附件名称", str(rec.get("arch", ""))),
+                         ("源文件", str(rec.get("src", "")))):
             if v:
                 lines.append("　%s：%s" % (label, v))
         arch_text = str(rec.get("arch_text", "") or rec.get("arch", ""))
@@ -1798,10 +1972,7 @@ def rf_history_raw(oplog_text):
             lines = [ln.replace("　附件名称：" + str(rec.get("arch", "")),
                                 "　附件名称：" + arch_text) for ln in lines]
         old, new = str(rec.get("old", "")), str(rec.get("new", ""))
-        shown_old = rf_mask_hash(old) if old else ""
-        shown_new = rf_mask_hash(new) if new else ""
-        mark = ("%s → %s" % (shown_old, shown_new)) if shown_old and shown_new \
-            else (shown_new or shown_old)
+        mark = ("%s → %s" % (old, new)) if old and new else (new or old)
         lines.append("　内容标记：%s" % (mark or "（无）"))
         created = str(rec.get("created", "")).replace("T", " ")
         updated = str(rec.get("updated", "")).replace("T", " ")
@@ -1810,7 +1981,7 @@ def rf_history_raw(oplog_text):
         if updated:
             lines.append("　最近更替：%s" % updated)
         blocks.append("\n".join(lines))
-    return "\n\n".join(blocks)
+    return "\n\n".join(reversed(blocks))
 
 
 def rf_verify_records(oplog_text):
@@ -2109,7 +2280,7 @@ def rf_take_over_older():
 
 
 def rf_acquire_single_instance():
-    """返回是否首个实例；非首个实例不报错。"""
+    """返回是否首个实例；非首个实例广播唤起已有窗口后静默退出。"""
     global _rf_mutex
     k32 = ctypes.windll.kernel32
     k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
@@ -2117,6 +2288,8 @@ def rf_acquire_single_instance():
     k32.GetLastError.restype = wintypes.DWORD
     mutex = k32.CreateMutexW(None, False, _RF_MUTEX_NAME)
     if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        if _user32:
+            _user32.PostMessageW(0xFFFF, _RF_WM_SHOW, 0, 0)  # HWND_BROADCAST
         return False
     _rf_mutex = mutex
     return True
@@ -2131,7 +2304,7 @@ def rf_app_lock():
     except Exception:
         takeover = None
     if not rf_acquire_single_instance():
-        return False, "已有实例在运行，本次不启动。"
+        return False, ""
     return True, takeover or ""
 
 
@@ -2443,10 +2616,28 @@ def rf_rewrite_display(txt, items):
                 r'(<hyperlink\b[^>]*\bref=["\']%s["\'][^>]*\bdisplay=["\'])[^"\']*(["\'])' % re.escape(ref),
                 lambda m: m.group(1) + esc + m.group(2), txt)
             def repl_c(m):
-                return re.sub(r"(<t\b[^>]*>)(.*?)(</t>)",
-                              lambda mm: mm.group(1) + esc + mm.group(3),
-                              m.group(0), count=1, flags=re.S)
-            txt = re.sub(r'<c r="%s"[^>]*>.*?</c>' % re.escape(ref), repl_c, txt, flags=re.S)
+                cell = m.group(0)
+                open_tag = re.match(r"<c\b[^>]*>", cell)
+                if not open_tag:
+                    return cell
+                head = open_tag.group(0)
+                if "<f" in cell:
+                    return cell  # 公式单元格由 formula 分支处理，不在此改写
+                if re.search(r'\bt=["\']s["\']', head):
+                    # 共享字符串被多处引用，不能改原条目；就地转内联串只改本单元格。
+                    new_head = re.sub(r'\bt=["\']s["\']', 't="inlineStr"', head)
+                    return new_head + "<is><t>" + esc + "</t></is></c>"
+                if "<t" in cell:
+                    return re.sub(r"(<t\b[^>]*>)(.*?)(</t>)",
+                                  lambda mm: mm.group(1) + esc + mm.group(3),
+                                  cell, count=1, flags=re.S)
+                if re.search(r"<v>.*?</v>", cell, re.S):
+                    # 直写值单元格无 <t>：转内联串写入新显示名。
+                    new_head = re.sub(r'\bt=["\'][^"\']*["\']', "", head)
+                    return new_head[:-1] + ' t="inlineStr"><is><t>' + esc + "</t></is></c>"
+                return cell
+            txt = re.sub(r'<c\b[^>]*\br=["\']%s["\'][^>]*>.*?</c>' % re.escape(ref),
+                         repl_c, txt, flags=re.S)
         elif kind == "prel":
             rid = anchor.get("rid", "")
             def repl_r(m):
@@ -3118,6 +3309,8 @@ def rf_ledger_repoint(folder, old_attach, fname, new_path, arch=None, row=None):
             doc["cells"].append(cell)
         cell["source"] = it.get("key", "")
         cell["arch"] = arch or os.path.basename(new_path)
+        if (row or {}).get("display"):
+            cell["display"] = row["display"]
     rf_ledger_save(folder, ledger)
     return True
 
@@ -3560,6 +3753,9 @@ def rf_ledger_sync(folder, idx=None, extra_roots=None):
         return ledger, changes, []
     attach = os.path.join(folder, ARCHIVE_DIR)
     by_key = {it.get("key"): it for it in ledger["items"]}
+    all_refs = sorted({ref for ch in changes
+                       for ref in (by_key.get(ch["key"]) or {}).get("refs", [])})
+    rf_ledger_refresh_display(ledger, rf_current_display_map(folder, all_refs))
     applied = []
     now = time.strftime("%Y-%m-%dT%H:%M:%S")
     for i, ch in enumerate(changes, 1):
@@ -3570,6 +3766,7 @@ def rf_ledger_sync(folder, idx=None, extra_roots=None):
                   f=os.path.basename(ch.get("path", "")))
         kind = ch["kind"]
         cells = "、".join(it.get("refs", [])) or "—"
+        disp = rf_ledger_display(ledger, it.get("refs", []), it.get("arch", ""))
         if kind == "replaced":
             arch = it.get("arch", "")
             dst = os.path.join(attach, arch)
@@ -3581,7 +3778,7 @@ def rf_ledger_sync(folder, idx=None, extra_roots=None):
                                (os.path.basename(ch["path"]), arch))
                 rf_op_log(folder, "源文件内容已更新", [
                     "底稿位置：%s" % cells,
-                    "显示名称：%s" % arch,
+                    "显示名称：%s" % disp,
                     "附件名称：%s（已用新内容替换）" % arch,
                     "源文件：%s" % rf_store_path(ch["path"]),
                     "内容标记：%s → %s" % (rf_mask_hash(old_hash), rf_mask_hash(new_hash)),
@@ -3604,7 +3801,7 @@ def rf_ledger_sync(folder, idx=None, extra_roots=None):
             src_line = "源文件：%s → %s" % (rf_store_path(before) or "（无）",
                                          rf_store_path(ch["path"]))
             common = ["底稿位置：%s" % cells,
-                      "显示名称：%s" % it.get("arch", ""),
+                      "显示名称：%s" % disp,
                       "附件名称：%s" % it.get("arch", ""),
                       src_line, hash_line, hash_full]
             if kind == "moved":
@@ -3737,6 +3934,8 @@ def rf_ledger_register(folder, collect_result, idx=None):
             for c in doc["cells"]:
                 if c.get("at") == cell_ref:
                     c["source"] = it.get("key", "")
+                    if entry.get("display"):
+                        c["display"] = entry["display"]
     rf_ledger_save(folder, ledger)
     return ledger
 
@@ -3999,6 +4198,7 @@ class RefilingApp:
         self.INFO_FG = "#224488"
         self.WARN_FG = "#854F0B"
         self.OK_FG = "#3B6D11"
+        self.DISP_FG = "#3B6D11"
         self.ACCENT = "#2563EB"
         self.ACCENT_HOVER = "#1D4ED8"
         self.ACCENT_FG = "#FFFFFF"
@@ -4231,6 +4431,48 @@ class RefilingApp:
                     user32.AttachThreadInput(tid_me, tid_fg, False)
         except Exception:
             pass
+
+    def install_show_hook(self):
+        """装单实例唤起钩子。回调只在队列留标记，由主线程 after 消费。"""
+        if not _user32 or os.name != "nt":
+            return
+        try:
+            _user32.GetAncestor.restype = ctypes.c_void_p
+            _user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            hwnd = _user32.GetAncestor(ctypes.c_void_p(self.root.winfo_id()), 2)
+            if not hwnd:
+                return
+            self._old_wndproc = _user32.GetWindowLongPtrW(
+                ctypes.c_void_p(hwnd), _GWLP_WNDPROC)
+            app = self
+
+            def wndproc(h, msg, wp, lp):
+                if msg == _RF_WM_SHOW:
+                    _RF_SHOW_Q.put("show")
+                    return 0
+                return _user32.CallWindowProcW(app._old_wndproc, h, msg, wp, lp)
+
+            self._show_wndproc = _WNDPROC(wndproc)
+            _user32.SetWindowLongPtrW(
+                ctypes.c_void_p(hwnd), _GWLP_WNDPROC,
+                ctypes.cast(self._show_wndproc, ctypes.c_void_p).value)
+            self._poll_show_request()
+        except Exception:
+            pass
+
+    def _poll_show_request(self):
+        try:
+            while not _RF_SHOW_Q.empty():
+                _RF_SHOW_Q.get_nowait()
+                try:
+                    if self.root.state() == "iconic":
+                        self.root.deiconify()
+                    self.root.lift()
+                    self._activate_window()
+                except Exception:
+                    pass
+        finally:
+            self.root.after(150, self._poll_show_request)
 
     # ---------- 边缘缩放 ----------
     def _edge_hit(self, e):
@@ -6674,39 +6916,90 @@ class RefilingApp:
         win = tk.Toplevel(self.root)
         win.title("归档历史 — " + os.path.basename(folder))
         win.configure(bg=self.BG)
+        # 独立窗口：默认足够宽以完整显示 hash 内容标记，保留最大化与横向滚动兜底。
+        win.geometry("1180x720")
+        win.minsize(760, 460)
         # 独立窗口：保留最大化按钮，便于把归档历史放大到全屏查看。
         nb = ttk.Notebook(win)
         nb.pack(fill="both", expand=True, padx=8, pady=8)
 
-        def add_tab(title, content, colored=False):
+        def add_tab(title, content, colored=False, hint=None):
             page = tk.Frame(nb, bg=self.SURFACE)
-            view = scrolledtext.ScrolledText(
-                page, wrap="none", relief="flat", borderwidth=0,
+            if hint:
+                tk.Label(page, text=hint, bg=self.SURFACE, fg=self.TXT_DIM,
+                         font=(self.FONT, 9), anchor="w").pack(fill="x", padx=10, pady=(6, 0))
+            wrap_frame = tk.Frame(page, bg=self.SURFACE)
+            wrap_frame.pack(fill="both", expand=True)
+            view = tk.Text(
+                wrap_frame, wrap="none", relief="flat", borderwidth=0,
                 bg=self.SURFACE, fg=self.TXT, font=(self.FONT, 9),
                 padx=10, pady=8)
-            view.pack(fill="both", expand=True)
+            hsb = ttk.Scrollbar(wrap_frame, orient="horizontal", command=view.xview)
+            vsb = ttk.Scrollbar(wrap_frame, orient="vertical", command=view.yview)
+            view.configure(xscrollcommand=hsb.set, yscrollcommand=vsb.set)
+            view.grid(row=0, column=0, sticky="nsew")
+            hsb.grid(row=1, column=0, sticky="ew")
+            vsb.grid(row=0, column=1, sticky="ns")
+            wrap_frame.rowconfigure(0, weight=1)
+            wrap_frame.columnconfigure(0, weight=1)
+            block_starts = []
             if colored:
                 view.tag_configure("stamp", foreground=self.INFO_FG,
                                    font=(self.FONT, 9, "bold"))
                 view.tag_configure("changed", foreground=self.WARN_FG,
                                    font=(self.FONT, 9, "bold"))
-                for line in content.splitlines():
-                    s = line.strip()
-                    if s.startswith("改的是："):
-                        continue
-                    if re.match(r"^\d{4}-\d{2}-\d{2} ", s):
-                        view.insert("end", line + "\n", "stamp")
-                    elif "→" in s:
-                        view.insert("end", line + "\n", "changed")
-                    else:
-                        view.insert("end", line + "\n")
+                view.tag_configure("dispname", foreground=self.DISP_FG,
+                                   font=(self.FONT, 9, "bold"))
+                view.tag_configure("jump", background=self.SEL_BG)
+                for block in content.split("\n\n"):
+                    block_starts.append(int(view.index("end").split(".")[0]))
+                    for line in block.splitlines():
+                        s = line.strip()
+                        if s.startswith("改的是："):
+                            continue
+                        if re.match(r"^\d{4}-\d{2}-\d{2} ", s):
+                            view.insert("end", line + "\n", "stamp")
+                        elif rf_is_link_line(s) and "\x01" in s:
+                            for piece, tag in rf_color_segments(line):
+                                view.insert("end", piece, tag) if tag else view.insert("end", piece)
+                            view.insert("end", "\n")
+                        elif s.startswith("内容标记："):
+                            view.insert("end", line + "\n", "changed")
+                        else:
+                            view.insert("end", line + "\n")
+                    view.insert("end", "\n")
             else:
                 view.insert("1.0", content)
             view.configure(state="disabled")
             nb.add(page, text=title)
+            return view, block_starts
 
-        add_tab("操作记录", rf_history_digest(text))
-        add_tab("原始记录", rf_history_raw(text) if text.strip() else "（空）", colored=True)
+        digest_view, _ = add_tab(
+            "操作记录", rf_history_digest(text),
+            hint="双击任意一行，跳到「操作记录明细」中的对应记录。")
+        detail_view, block_starts = add_tab(
+            "操作记录明细", rf_history_raw(text, mark_display=True) if text.strip() else "（空）",
+            colored=True)
+
+        def on_digest_double(e):
+            if not block_starts:
+                return
+            try:
+                row = int(digest_view.index("@%d,%d" % (e.x, e.y)).split(".")[0])
+            except (ValueError, TypeError):
+                return
+            idx = row - 1
+            if not 0 <= idx < len(block_starts):
+                return
+            lineno = block_starts[idx]
+            nb.select(1)
+            detail_view.configure(state="normal")
+            detail_view.tag_remove("jump", "1.0", "end")
+            detail_view.tag_add("jump", "%d.0" % lineno, "%d.end" % lineno)
+            detail_view.see("%d.0" % lineno)
+            detail_view.configure(state="disabled")
+
+        digest_view.bind("<Double-Button-1>", on_digest_double)
 
         def add_verify_tab():
             page = tk.Frame(nb, bg=self.SURFACE)
@@ -7164,6 +7457,8 @@ class RefilingApp:
             yscrollcommand=lambda *a: (yscroll.set(*a), self._schedule_marks()),
             xscrollcommand=lambda *a: (xscroll.set(*a), self._schedule_marks()))
         tree.bind("<Configure>", lambda _e: self._schedule_marks())
+        tree.bind("<B1-Motion>", lambda _e: self._schedule_marks())
+        tree.bind("<ButtonRelease-1>", lambda _e: self._schedule_marks())
         tree.bind("<<TreeviewOpen>>", lambda _e: self._schedule_marks())
         tree.bind("<<TreeviewClose>>", lambda _e: self._schedule_marks())
         self._pick_boxes = {}
@@ -7695,7 +7990,7 @@ class RefilingApp:
     def ensure_docs_closed(self, paths, action="归集"):
         """待写底稿被 Excel 打开时，给时间保存或按键直接关；返回是否可继续。
 
-        参照 ADL 的等待窗形态：倒计时轮询 +「我已关闭 / 取消 / 直接关闭」。
+        倒计时轮询 +「我已关闭 / 取消 / 直接关闭」。
         「直接关闭」二次确认后只关这些底稿（COM），不动用户其它工作簿。
         """
         paths = [p for p in dict.fromkeys(paths) if p and os.path.isfile(p)]
@@ -8044,9 +8339,7 @@ def main():
                   (time.strftime("%Y-%m-%d %H:%M:%S"), VERSION, os.getpid()))
     ok, reason = rf_app_lock()
     if not ok:
-        root = tk.Tk()
-        root.withdraw()
-        rf_notice(root, reason, kind="warning")
+        # 已广播唤起已有实例；本进程建窗反而会留下看不见的窗口，直接退出。
         return
     if Image is None:
         root = tk.Tk()
@@ -8055,6 +8348,7 @@ def main():
         return
     root = tk.Tk()
     app = RefilingApp(root)
+    root.after(400, app.install_show_hook)
     if reason:
         app.log(reason)
     updated_from = rf_updated_from_arg()

@@ -23,7 +23,7 @@ try:
 except ImportError:
     Image = ImageDraw = ImageTk = None
 
-VERSION = "0.0.1"
+VERSION = "0.0.2"
 APP_NAME = "Re-Filing"
 
 
@@ -403,10 +403,10 @@ def rf_walk_files(roots, include_archive=False):
                     yield full
 
 
-def rf_build_index(root):
+def rf_build_index(root, include_archive=True):
     """整次扫描只遍历一次所选文件夹，后续断链查找全部走这里的缓存。"""
     idx = {"all": [], "by_name": {}, "baselines": {}, "hashes": {}, "exists": {}}
-    for full in rf_walk_files([root], include_archive=True):
+    for full in rf_walk_files([root], include_archive=include_archive):
         idx["all"].append(full)
         idx["by_name"].setdefault(os.path.basename(full).lower(), []).append(full)
         if os.path.basename(full) == "_attachlink_baseline.csv":
@@ -630,40 +630,54 @@ def rf_make_target(raw, dst, doc_dir):
 def rf_new_paths(rows, attach_dir, rename_scope=False):
     seen = {}
     name_used = {}
-    plan = []
+    items = []
     for r in rows:
         if not r.get("_selected") or r.get("state") not in COLLECTIBLE:
-            plan.append(None)
+            items.append(None)
             continue
         src = r.get("origin") or r.get("found") or ""
         if not src or not (os.path.isfile(src) or os.path.isdir(src)):
-            plan.append(None)
+            items.append(None)
             continue
         is_dir = os.path.isdir(src)
         if is_dir:
             h = "dir:" + os.path.normcase(os.path.abspath(src))
             base = os.path.basename(src)
-            arch = base
         else:
             try:
                 h = rf_sha256(src)
             except OSError:
-                plan.append(None)
+                items.append(None)
                 continue
             base = os.path.basename(src)
-            if h in seen:
-                arch = seen[h]
-            else:
-                final = r.get("final", "—")
-                arch = final if r.get("picked") and final and final != "—" else base
+        final = r.get("final", "—")
+        wanted = final if (not is_dir and r.get("picked") and final and final != "—") else base
+        items.append((src, h, base, is_dir, wanted))
+
+    # 同一源文件（hash 相同）只落盘一份：组内任一显式自定义名优先，避免后续行的自定义名被丢弃。
+    for it in items:
+        if not it:
+            continue
+        _src, h, base, _is_dir, wanted = it
+        if h in seen:
+            if seen[h] == base and wanted != base:
+                seen[h] = wanted
+        else:
+            seen[h] = wanted
+
+    plan = []
+    for it in items:
+        if not it:
+            plan.append(None)
+            continue
+        src, h, _base, is_dir, _wanted = it
+        arch = seen[h]
         if arch in name_used and name_used[arch] != h:
             stem, ext = os.path.splitext(arch)
             k = name_used.get(arch + "#n", 0) + 1
             name_used[arch + "#n"] = k
             arch = "%s_%d%s" % (stem, k, ext)
         name_used[arch] = h
-        if not is_dir:
-            seen[h] = arch
         dst = os.path.join(attach_dir, arch)
         plan.append((src, dst, arch, is_dir))
     return plan
@@ -780,7 +794,7 @@ def rf_rewrite_docs(doc_rows, plan_by_file, attach_dir):
             newt = rf_make_target(r.get("raw"), dst, doc_dir)
             if r.get("kind") in ("formula", "field") and not newt.lower().startswith("file:"):
                 newt = newt.replace("/", "\\")
-            new_name = arch if r.get("picked") and r.get("final") and r["final"] != "—" else ""
+            new_name = arch if (not is_dir and arch != os.path.basename(src)) else ""
             anchor = r.get("disp_anchor") or {}
             if r.get("kind") in ("formula", "field"):
                 old_expr = r.get("expr") if r.get("kind") == "formula" and r.get("expr") else r.get("raw")
@@ -976,6 +990,190 @@ def rf_collect(folder, scan_result, picked_rows, rename_scope=False):
             "rewritten": log, "problems": problems, "copied": copied,
             "selected": len(manifest), "renamed_sources": renamed_sources,
             "updates": updates}
+
+
+# ---------- 源文件台账：登记 / 变更检测 / 覆盖同步 ----------
+LEDGER_FILE = "Re-Filing_源文件记录.json"
+
+
+def rf_ledger_path(folder):
+    return os.path.join(folder, LEDGER_FILE)
+
+
+def rf_ledger_load(folder):
+    try:
+        with open(rf_ledger_path(folder), encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"schema": 1, "created": "", "updated": "", "root": folder, "items": []}
+
+
+def rf_ledger_save(folder, ledger):
+    ledger["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    ledger["root"] = folder
+    if not ledger.get("created"):
+        ledger["created"] = ledger["updated"]
+    path = rf_ledger_path(folder)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(ledger, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    return path
+
+
+def rf_file_sig(path, idx=None):
+    try:
+        st = os.stat(path)
+        digest = rf_hash_cached(path, idx) if idx is not None else rf_sha256(path)
+        return digest, st.st_size, st.st_mtime
+    except OSError:
+        return "", 0, 0
+
+
+def rf_ledger_index(folder, idx=None):
+    """台账找回只用非附件候选，避免把归档副本误当源文件。"""
+    valid = {os.path.normcase(p) for p in rf_walk_files([folder], include_archive=False)}
+    if idx is None:
+        idx = rf_build_index(folder, include_archive=False)
+    else:
+        idx = dict(idx)
+        idx["all"] = [p for p in idx["all"] if os.path.normcase(p) in valid]
+        idx["by_name"] = {}
+        idx["hashes"] = {}
+        for p in idx["all"]:
+            idx["by_name"].setdefault(os.path.basename(p).lower(), []).append(p)
+    return idx
+
+
+def rf_ledger_check(folder, idx=None):
+    """只读检测台账条目的源文件变更，不写盘。"""
+    ledger = rf_ledger_load(folder)
+    idx = rf_ledger_index(folder, idx)
+    changes = []
+    for it in ledger["items"]:
+        path = it.get("path", "")
+        key = it.get("key", "")
+        old_hash = it.get("hash", "")
+        is_dir = it.get("kind") == "dir"
+        if path and os.path.exists(path):
+            if is_dir:
+                continue
+            digest, size, mtime = rf_file_sig(path, idx)
+            if digest and digest != old_hash:
+                changes.append({"key": key, "kind": "replaced", "path": path,
+                                "new_hash": digest, "size": size, "mtime": mtime,
+                                "arch": it.get("arch", "")})
+            continue
+        found = None
+        if is_dir:
+            for c in idx["by_name"].get(os.path.basename(path).lower(), []):
+                if os.path.isdir(c):
+                    found = c
+                    break
+        else:
+            if key:
+                found = rf_find_by_index(idx, path, key)
+            if not found and old_hash and old_hash != key:
+                found = rf_find_by_index(idx, path, old_hash)
+            if not found and path:
+                cands = idx["by_name"].get(os.path.basename(path).lower(), [])
+                found = cands[0] if cands else None
+        if not found:
+            changes.append({"key": key, "kind": "missing", "path": path,
+                            "arch": it.get("arch", "")})
+            continue
+        if is_dir:
+            changes.append({"key": key, "kind": "renamed", "path": found,
+                            "arch": it.get("arch", "")})
+        else:
+            digest, size, mtime = rf_file_sig(found, idx)
+            changes.append({"key": key, "kind": "renamed", "path": found,
+                            "new_hash": digest, "size": size, "mtime": mtime,
+                            "arch": it.get("arch", "")})
+    return ledger, changes
+
+
+def rf_ledger_sync(folder, idx=None):
+    """检测并应用变更：内容被替换的源文件覆盖附件副本（旧副本先备份），改名更新路径。"""
+    idx = rf_ledger_index(folder, idx)
+    ledger, changes = rf_ledger_check(folder, idx)
+    if not changes:
+        return ledger, changes, []
+    attach = os.path.join(folder, ARCHIVE_DIR)
+    by_key = {it.get("key"): it for it in ledger["items"]}
+    applied = []
+    now = time.strftime("%Y-%m-%dT%H:%M:%S")
+    for ch in changes:
+        it = by_key.get(ch["key"])
+        if it is None:
+            continue
+        kind = ch["kind"]
+        if kind == "replaced":
+            arch = it.get("arch", "")
+            dst = os.path.join(attach, arch)
+            if arch and os.path.isfile(ch["path"]) and os.path.isfile(dst):
+                backup = os.path.join(attach, "_history", time.strftime("%Y%m%d_%H%M%S"))
+                os.makedirs(backup, exist_ok=True)
+                shutil.copy2(dst, os.path.join(backup, arch + ".prev"))
+                shutil.copy2(ch["path"], dst)
+                applied.append("替换：%s → 附件/%s（旧副本已备份）" %
+                               (os.path.basename(ch["path"]), arch))
+            it.update(path=ch["path"], hash=ch["new_hash"], size=ch["size"],
+                      mtime=ch["mtime"], synced=now, status="active")
+        elif kind == "renamed":
+            before = os.path.basename(it.get("path", ""))
+            it["path"] = ch["path"]
+            if ch.get("new_hash"):
+                it.update(hash=ch["new_hash"], size=ch["size"], mtime=ch["mtime"])
+            it.update(synced=now, status="active")
+            applied.append("改名：%s → %s" % (before, os.path.basename(ch["path"])))
+        else:
+            it["status"] = "missing"
+            applied.append("丢失：%s（附件副本保留）" % it.get("path", ""))
+    rf_ledger_save(folder, ledger)
+    return ledger, changes, applied
+
+
+def rf_ledger_register(folder, collect_result, idx=None):
+    """归集后登记或更新台账条目。"""
+    ledger = rf_ledger_load(folder)
+    idx = rf_ledger_index(folder, idx)
+    now = time.strftime("%Y-%m-%dT%H:%M:%S")
+    for entry in collect_result.get("manifest", []):
+        src = entry.get("src", "")
+        arch = entry.get("arch", "")
+        ref = "%s#%s" % (entry.get("file", ""), entry.get("idx", ""))
+        if not src or not arch:
+            continue
+        is_dir = os.path.isdir(src)
+        if is_dir:
+            key = "dir:" + os.path.normcase(os.path.abspath(src))
+            digest, size, mtime = "", 0, 0
+        else:
+            digest, size, mtime = rf_file_sig(src, idx)
+            if not digest:
+                continue
+            key = digest
+        it = None
+        for existing in ledger["items"]:
+            if os.path.normcase(os.path.abspath(existing.get("path", ""))) == os.path.normcase(os.path.abspath(src)):
+                it = existing
+                break
+        if it is None:
+            it = next((x for x in ledger["items"] if x.get("key") == key), None)
+        if it is None:
+            it = {"key": key, "recorded": now, "refs": []}
+            ledger["items"].append(it)
+        if ref not in it.get("refs", []):
+            it.setdefault("refs", []).append(ref)
+        it.update(path=src, hash=digest, size=size, mtime=mtime, synced=now,
+                  arch=arch, kind="dir" if is_dir else "file", status="active")
+    rf_ledger_save(folder, ledger)
+    return ledger
+
 
 class RefilingApp:
     ROW_HEIGHT = 26
@@ -2317,8 +2515,29 @@ class RefilingApp:
         self.log("扫描完成：%d 份底稿 / %d 条链接。" % (nfiles, nlinks))
         if not nlinks:
             self.log("未发现可识别的本地链接。")
+        self._report_ledger_changes(folder, "扫描")
         self._has_result = True
         self.update_status()
+
+    def _report_ledger_changes(self, folder, when):
+        try:
+            ledger, changes = rf_ledger_check(folder)
+        except Exception as exc:
+            self.log("源文件记录检测失败：" + str(exc))
+            return
+        self._ledger_changes = changes
+        counts = {}
+        for ch in changes:
+            counts[ch["kind"]] = counts.get(ch["kind"], 0) + 1
+        if not changes:
+            self.log("源文件记录：%s未发现源文件变更。" % (when + "时"))
+            return
+        parts = []
+        for kind, label in (("replaced", "内容被替换"), ("renamed", "已改名"), ("missing", "找不到源文件")):
+            if counts.get(kind):
+                parts.append("%s %d 项" % (label, counts[kind]))
+        self.log("源文件记录：%s检测到 %s；归集时将按最新源文件同步归档副本。" %
+                 (when + "时", "，".join(parts)))
         self.show_summary()
         self.open_preview()
     def on_rollback(self):
@@ -3041,7 +3260,11 @@ class RefilingApp:
                         }
                         break
         try:
+            _ledger, _changes, applied = rf_ledger_sync(folder)
+            for line in applied:
+                self.log("源文件同步：" + line)
             result = rf_collect(folder, data, picked, self.rename_scope_var.get())
+            rf_ledger_register(folder, result)
         except Exception as exc:
             self.log("归集失败：" + str(exc))
             messagebox.showerror(APP_NAME, "归集失败：\n" + str(exc), parent=self.preview_window)

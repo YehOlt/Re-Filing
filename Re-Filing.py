@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Re-Filing — 审计底稿链接归集
 
-扫描 → 预览 → 复制 → ZIP 部件级改写 → 校验 → 清单；源文件记录留痕在 附件/_history。
+扫描 → 预览 → 复制 → ZIP 部件级改写 → 校验 → 清单；RF源文件变更记录留痕在 附件/_history。
 """
 
 import base64
@@ -36,7 +36,7 @@ try:
 except ImportError:
     comtypes = auto = None
 
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 APP_NAME = "Re-Filing"
 
 # 扫描进度：单例操作，用模块级快照跨后台线程与 UI 轮询传递。
@@ -736,14 +736,16 @@ def rf_exists_cached(path, idx, is_dir=False, any_path=False):
         probe = os.path.exists if any_path else (os.path.isdir if is_dir else os.path.isfile)
         if str(path).startswith("\\\\") or str(path).startswith("//"):
             box = []
+            done = threading.Event()
             def work():
                 try:
                     box.append(bool(probe(path)))
                 except OSError:
                     box.append(False)
-            th = threading.Thread(target=work, daemon=True)
-            th.start()
-            th.join(0.6)
+                finally:
+                    done.set()
+            start_bg(work)
+            done.wait(0.6)
             cache[key] = bool(box) and box[0]
         else:
             try:
@@ -1034,7 +1036,8 @@ def rf_new_paths(rows, attach_dir):
     return plan
 
 
-HISTORY_FILE = "源文件记录.jsonl"
+HISTORY_FILE = "RF源文件变更记录.jsonl"
+LEGACY_HISTORY_FILE = "源文件记录.jsonl"
 OPLOG_FILE = "RF操作记录.txt"
 
 
@@ -1082,24 +1085,34 @@ def rf_history_append(history_dir, action, index, src, digest="", root=None):
               "action": action, "index": index,
               "name": os.path.basename(rf_resolve_path(src)), "hash": digest,
               "path": rf_store_path(src)}
+    latest = {}
+    for name in (HISTORY_FILE, LEGACY_HISTORY_FILE):
+        try:
+            with open(os.path.join(history_dir, name), encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    key = rec.get("index")
+                    if not key:
+                        continue
+                    old = latest.get(key)
+                    if old is None or str(rec.get("time", "")) >= str(old.get("time", "")):
+                        latest[key] = rec
+        except OSError:
+            pass
     records = []
-    try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if rec.get("index") != index:
-                    p = rec.get("path", "")
-                    if p and "%" not in p:
-                        rec["path"] = rf_store_path(p)
-                    records.append(rec)
-    except OSError:
-        pass
+    for key, rec in latest.items():
+        if key == index:
+            continue
+        p = rec.get("path", "")
+        if p and "%" not in p:
+            rec["path"] = rf_store_path(p)
+        records.append(rec)
     records.append(record)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -2329,6 +2342,36 @@ def rf_rename_archived(folder, rename_rows):
     return {"rewritten": rewritten, "renamed": renamed,
             "cells": [r for refs in cells_by_old.values() for r in refs],
             "history": history, "attach": attach_dir}
+
+
+# ---- 后台任务启动器：UI 回调不得现场 Thread.start() ----
+# 实测卡死栈：主线程在 Thread.start() 里等新线程 set _started，而新线程
+# bootstrap 时 GC 触发 tkinter Font.__del__ 回调 Tcl，两边互锁、界面卡死。
+# 改为启动时建一条常驻 launcher，运行时 UI 只投递任务、不现场建线程；
+# launcher 不碰 Tk、不持 Tcl 锁，即便某次后台启动卡住也不会拖住界面。
+_ORIGINAL_THREAD = threading.Thread
+_BG_Q = queue.Queue()
+
+
+def _bg_launcher():
+    while True:
+        item = _BG_Q.get()
+        if item is None:
+            return
+        target, args, kwargs = item
+        try:
+            _ORIGINAL_THREAD(target=target, args=args, kwargs=kwargs,
+                             daemon=True).start()
+        except Exception:
+            pass
+
+
+_ORIGINAL_THREAD(target=_bg_launcher, daemon=True).start()
+
+
+def start_bg(target, args=(), kwargs=None):
+    """投递后台任务；UI 线程永不现场 Thread.start()。"""
+    _BG_Q.put((target, args, kwargs or {}))
 
 
 class RefilingApp:
@@ -3734,7 +3777,7 @@ class RefilingApp:
             return
         scan_root = getattr(self, "_scan_folder", "")
         if not scan_root:
-            messagebox.showinfo(APP_NAME, "尚未选择底稿文件夹，无法更新源文件记录。", parent=win)
+            messagebox.showinfo(APP_NAME, "尚未选择底稿文件夹，无法更新RF源文件变更记录。", parent=win)
             return
         doc_path = self._doc_path_for(fname)
         if not doc_path:
@@ -3899,11 +3942,11 @@ class RefilingApp:
     def select_folder(self):
         messagebox.showinfo(
             APP_NAME,
-            "选择归档的「财报底稿」文件夹前，请先确认：\n\n"
-            "1. 鼎信诺 → 系统配置 → 会计报表和实质性底稿 → 设置项目默认底稿格式为 xlsx"
-            "（做底稿前就要设置好）。\n"
-            "2. 鼎信诺 → 底稿归档 → 勾选「保留 Excel 自带公式」。\n"
-            "3. 此处选择归档的「财报底稿」文件夹。\n\n"
+            "选择「财报底稿」文件夹前，请确认鼎信诺已按以下设置：\n\n"
+            "1. 系统配置 → 会计报表和实质性底稿：项目默认底稿格式设为 xlsx。\n"
+            "   若未提前设置，第2步保存格式选「Office2007以上」即可。\n"
+            "2. 底稿归档：勾选「保留 Excel 自带公式」，保存格式选「Office2007以上」。\n"
+            "3. 选择归档好的「财报底稿」文件夹。\n\n"
             "点「确定」后继续选择文件夹。",
             parent=self.root)
         path = filedialog.askdirectory(title="选择底稿文件夹", mustexist=True)
@@ -4004,7 +4047,7 @@ class RefilingApp:
             finally:
                 _RF_SCAN["done"] = True
 
-        threading.Thread(target=worker, daemon=True).start()
+        start_bg(worker)
         self.root.after(80, self._poll_scan_progress)
 
     def _open_scan_progress(self):
@@ -4153,7 +4196,7 @@ class RefilingApp:
             try:
                 _ledger, changes = rf_ledger_check(folder)
             except Exception as exc:
-                self.log("源文件记录检测失败：" + str(exc))
+                self.log("RF源文件变更记录检测失败：" + str(exc))
                 return
         # 把台账比对结论写回清单行；源文件有变动的行开放勾选，供归集时同步
         marked = 0
@@ -4176,7 +4219,7 @@ class RefilingApp:
         if marked:
             self.log("清单状态：%d 条已归集链接已标注外部源文件比对结果。" % marked)
         if not changes:
-            self.log("源文件记录：%s未发现源文件变更。" % (when + "时"))
+            self.log("RF源文件变更记录：%s未发现源文件变更。" % (when + "时"))
             return
         parts = []
         for kind, label in (("replaced", "内容被替换"), ("renamed", "已改名"),
@@ -4184,7 +4227,7 @@ class RefilingApp:
             if counts.get(kind):
                 parts.append("%s %d 项" % (label, counts[kind]))
         suffix = "，勾选后点「归集勾选」同步" if pending else ""
-        self.log("源文件记录：%s检测到 %s（仅检测，未改动附件）%s。" %
+        self.log("RF源文件变更记录：%s检测到 %s（仅检测，未改动附件）%s。" %
                  (when + "时", "，".join(parts), suffix))
     def on_settings(self):
         messagebox.showinfo(APP_NAME, "设置面板将在后续版本接入。", parent=self.root)
@@ -4194,7 +4237,7 @@ class RefilingApp:
             f"关于 {APP_NAME}",
             f"{APP_NAME} v{VERSION}\n链接归集 · 审计底稿附件归档\n\n"
             "已实装扫描、清单、复制、改写与校验。\n"
-            "源文件记录留痕在 附件\\_history。", parent=self.root)
+            "RF源文件变更记录留痕在 附件\\_history。", parent=self.root)
 
     def on_release_page(self):
         webbrowser.open(RELEASE_PAGE_URL)
@@ -4266,7 +4309,7 @@ class RefilingApp:
         def worker():
             box.put(rf_fetch_manifest())
 
-        threading.Thread(target=worker, daemon=True).start()
+        start_bg(worker)
 
         def poll():
             try:
@@ -4297,7 +4340,7 @@ class RefilingApp:
                     "更新下载：%d 字节%s" % (done, ("/%d" % total) if total > 0 else "")))
             box.put(rf_download_verified_exe(manifest, exe_dir, on_progress=progress))
 
-        threading.Thread(target=worker, daemon=True).start()
+        start_bg(worker)
 
         def poll():
             try:

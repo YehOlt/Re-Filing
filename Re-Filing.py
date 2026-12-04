@@ -23,7 +23,7 @@ try:
 except ImportError:
     Image = ImageDraw = ImageTk = None
 
-VERSION = "0.0.11"
+VERSION = "0.0.12"
 APP_NAME = "Re-Filing"
 
 
@@ -2283,13 +2283,13 @@ class RefilingApp:
         # 中间明细表（最后占满剩余空间）
         tbl = tk.Frame(self.summary, bg=self.SURFACE)
         tbl.pack(fill="both", expand=True, side="top", padx=12, pady=(0, 2))
-        scols = ("loc", "display", "final", "action", "status")
+        scols = ("loc", "display", "action", "status")
         self.summary_tree = ttk.Treeview(tbl, columns=scols, show="headings",
                                          selectmode="browse", style="LC.Small.Treeview",
                                          height=8)
-        shead = {"loc": "链接所在位置", "display": "链接显示文字", "final": "统一后名称",
+        shead = {"loc": "链接所在位置", "display": "链接显示文字",
                  "action": "执行情况", "status": "状态"}
-        swidth = {"loc": 232, "display": 156, "final": 176, "action": 268, "status": 118}
+        swidth = {"loc": 232, "display": 156, "action": 268, "status": 118}
         for c in scols:
             self.summary_tree.heading(c, text=shead[c], anchor="w")
             self.summary_tree.column(c, width=swidth[c], anchor="w", minwidth=50,
@@ -2440,8 +2440,7 @@ class RefilingApp:
                 iid = tree.insert(
                     "", "end",
                     values=("%s · %s" % (fname, row["src"]), row["display"],
-                            row["final"], self._summary_action(row),
-                            self._short_status(row)),
+                            self._summary_action(row), self._short_status(row)),
                     tags=(row["state"],))
                 self._summary_items[iid] = (fname, row)
 
@@ -2879,8 +2878,7 @@ class RefilingApp:
                 if r is row:
                     tree.item(iid,
                               values=("%s · %s" % (fname, row["src"]), row["display"],
-                                      row["final"], self._summary_action(row),
-                                      self._short_status(row)),
+                                      self._summary_action(row), self._short_status(row)),
                               tags=(row["state"],))
         self._update_stats()
         ptree = self.tree

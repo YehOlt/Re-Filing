@@ -49,7 +49,7 @@ except ImportError:
     shell = shellcon = None
     COM_AVAILABLE = False
 
-VERSION = "0.3.8"
+VERSION = "0.3.9"
 APP_NAME = "Re-Filing"
 _RF_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
@@ -1067,7 +1067,62 @@ def rf_show_error(parent, action, exc, context=""):
     if context:
         lines += ["", context]
     lines += ["", "技术信息：%s: %s" % (type(exc).__name__, str(exc))]
-    messagebox.showerror(APP_NAME, '\n'.join(lines), parent=parent)
+    rf_notice(parent, '\n'.join(lines), kind="error")
+
+
+# 提示类弹窗配色（与界面主题一致），供自绘提示复用
+_NOTE_LIGHT = {"BG": "#F8FAFC", "TXT": "#111111", "DIM": "#555555", "LINE": "#DDDDDD",
+               "INFO": "#2563EB", "WARN": "#D97706", "ERROR": "#CC2222"}
+
+
+def rf_notice(parent, message, kind="info", title=None):
+    """自绘只读提示窗（info/warning/error），替代系统原生消息框。"""
+    kind = kind if kind in ("info", "warning", "error") else "info"
+    color = {"info": _NOTE_LIGHT["INFO"], "warning": _NOTE_LIGHT["WARN"],
+             "error": _NOTE_LIGHT["ERROR"]}[kind]
+    symbol = {"info": "i", "warning": "!", "error": "×"}[kind]
+    root = parent if parent is not None else tk._default_root
+    win = tk.Toplevel(root)
+    win.title(title or APP_NAME)
+    win.configure(bg=_NOTE_LIGHT["BG"])
+    win.transient(root)
+    win.resizable(False, False)
+    box = tk.Frame(win, bg=_NOTE_LIGHT["BG"], highlightbackground=_NOTE_LIGHT["LINE"],
+                   highlightthickness=1)
+    box.pack(fill="both", expand=True, padx=12, pady=12)
+    head = tk.Frame(box, bg=_NOTE_LIGHT["BG"])
+    head.pack(fill="x", padx=16, pady=(14, 8))
+    icon = tk.Label(head, text=symbol, bg=color, fg="#FFFFFF",
+                    font=("Segoe UI", 14, "bold"), width=2, height=1)
+    icon.pack(side="left", padx=(0, 12))
+    tk.Label(head, text=title or APP_NAME, bg=_NOTE_LIGHT["BG"],
+             fg=_NOTE_LIGHT["TXT"], font=("Segoe UI", 11, "bold"),
+             anchor="w").pack(side="left", fill="x", expand=True)
+    tk.Label(box, text=message, bg=_NOTE_LIGHT["BG"], fg=_NOTE_LIGHT["TXT"],
+             font=("Segoe UI", 10), anchor="w", justify="left",
+             wraplength=620).pack(fill="x", padx=16, pady=(0, 12))
+    tk.Frame(box, bg=_NOTE_LIGHT["LINE"], height=1).pack(fill="x", padx=16)
+    bf = tk.Frame(box, bg=_NOTE_LIGHT["BG"])
+    bf.pack(fill="x", padx=16, pady=(8, 12))
+    btn = tk.Button(bf, text="确定", width=10, default="active",
+                    bg="#FFFFFF", fg=_NOTE_LIGHT["TXT"], relief="solid",
+                    highlightbackground=color, highlightthickness=1,
+                    command=win.destroy)
+    btn.pack(side="right")
+    btn.focus_force()
+    win.bind("<Return>", lambda _e: win.destroy())
+    win.bind("<Escape>", lambda _e: win.destroy())
+    win.protocol("WM_DELETE_WINDOW", win.destroy)
+    win.update_idletasks()
+    px = root.winfo_rootx() + root.winfo_width() // 2
+    py = root.winfo_rooty() + root.winfo_height() // 2
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+    win.geometry("+%d+%d" % (max(0, min(px - w // 2, sw - w)),
+                             max(0, min(py - h // 2, sh - h))))
+    win.grab_set()
+    win.lift()
+    root.wait_window(win)
 
 
 def rf_replace_with_retry(src, dst, attempts=3, delay=0.15):
@@ -1099,7 +1154,7 @@ def rf_repair_busy_guard(fn):
         if busy is None:
             busy = self._repair_busy = set()
         if key and key in busy:
-            messagebox.showinfo(APP_NAME, "正在处理同一份底稿，请稍候再试。", parent=win)
+            rf_notice(win, "正在处理同一份底稿，请稍候再试。", kind="info")
             return None
         if key:
             busy.add(key)
@@ -4439,14 +4494,14 @@ class RefilingApp:
     def _detail_jump(self, info):
         target = info["src"] if info["src_exists"] else os.path.dirname(info["src"])
         if not target or not os.path.exists(target):
-            messagebox.showinfo(APP_NAME, "外部源文件不存在，无法跳转。", parent=self._detail_win)
+            rf_notice(self._detail_win, "外部源文件不存在，无法跳转。", kind="info")
             return
         os.startfile(target if os.path.isdir(target) else os.path.dirname(target))
         self.log("[跳转源文件] " + info["src"])
 
     def _detail_open_arc(self, info):
         if not info["arc_exists"]:
-            messagebox.showinfo(APP_NAME, "附件副本不存在。", parent=self._detail_win)
+            rf_notice(self._detail_win, "附件副本不存在。", kind="info")
             return
         os.startfile(info["arc"])
         self.log("[打开附件副本] " + info["arc"])
@@ -4862,11 +4917,11 @@ class RefilingApp:
     def _apply_repair(self, fname, row, path, win):
         path = (path or "").strip()
         if not path or not os.path.exists(path):
-            messagebox.showinfo(APP_NAME, "请先选择磁盘上真实存在的文件。", parent=win)
+            rf_notice(win, "请先选择磁盘上真实存在的文件。", kind="info")
             return
         doc_path = self._doc_path_for(fname)
         if not doc_path:
-            messagebox.showerror(APP_NAME, "找不到对应底稿文件，无法修复。", parent=win)
+            rf_notice(win, "找不到对应底稿文件，无法修复。", kind="error")
             return
         tmp_path = doc_path + ".rf_tmp"
         if os.path.exists(tmp_path):
@@ -4932,15 +4987,15 @@ class RefilingApp:
     def _apply_force_repoint(self, fname, row, path, win):
         path = (path or "").strip()
         if not path or not os.path.exists(path):
-            messagebox.showinfo(APP_NAME, "请先选择磁盘上真实存在的文件。", parent=win)
+            rf_notice(win, "请先选择磁盘上真实存在的文件。", kind="info")
             return
         scan_root = getattr(self, "_scan_folder", "")
         if not scan_root:
-            messagebox.showinfo(APP_NAME, "尚未选择底稿文件夹，无法更新归档操作记录。", parent=win)
+            rf_notice(win, "尚未选择底稿文件夹，无法更新归档操作记录。", kind="info")
             return
         doc_path = self._doc_path_for(fname)
         if not doc_path:
-            messagebox.showerror(APP_NAME, "找不到对应底稿文件，无法重指。", parent=win)
+            rf_notice(win, "找不到对应底稿文件，无法重指。", kind="error")
             return
         tmp_path = doc_path + ".rf_tmp"
         if os.path.exists(tmp_path):
@@ -5120,26 +5175,21 @@ class RefilingApp:
     def select_folder(self):
         if not getattr(self, "_folder_tip_shown", False):
             self._folder_tip_shown = True
-            messagebox.showinfo(
-                APP_NAME,
-                "选择「财报底稿」文件夹前，请确认鼎信诺已按以下设置：\n\n"
+            rf_notice(self.root, "选择「财报底稿」文件夹前，请确认鼎信诺已按以下设置：\n\n"
                 "1. 系统配置 → 会计报表和实质性底稿：项目默认底稿格式设为 xlsx。\n"
                 "   若未提前设置，第2步保存格式选「Office2007以上」即可。\n"
                 "2. 底稿归档：勾选「保留 Excel 自带公式」，保存格式选「Office2007以上」。\n"
                 "3. 选择归档好的「财报底稿」文件夹。\n\n"
-                "点「确定」后继续选择文件夹。",
-                parent=self.root)
+                "点「确定」后继续选择文件夹。", kind="info")
         while True:
             path = filedialog.askdirectory(title="选择底稿文件夹", mustexist=True)
             if not path:
                 return
             if rf_is_broad_folder(path):
-                messagebox.showwarning(
-                    APP_NAME, rf_broad_folder_message(path), parent=self.root)
+                rf_notice(self.root, rf_broad_folder_message(path), kind="warning")
                 continue
             if rf_is_archive_root(path):
-                messagebox.showwarning(
-                    APP_NAME, rf_archive_root_message(path), parent=self.root)
+                rf_notice(self.root, rf_archive_root_message(path), kind="warning")
                 continue
             self.apply_startup_folder(path)
             return
@@ -5148,12 +5198,10 @@ class RefilingApp:
         """命令行参数指定目录时，复用手选后的初始化流程，跳过选目录弹窗。"""
         norm = os.path.normpath(path)
         if rf_is_broad_folder(norm):
-            messagebox.showwarning(
-                APP_NAME, rf_broad_folder_message(norm), parent=self.root)
+            rf_notice(self.root, rf_broad_folder_message(norm), kind="warning")
             return False
         if rf_is_archive_root(norm):
-            messagebox.showwarning(
-                APP_NAME, rf_archive_root_message(norm), parent=self.root)
+            rf_notice(self.root, rf_archive_root_message(norm), kind="warning")
             return False
         self.folder_var.set(norm)
         self.guide_title.configure(text="已选择：" + self.folder_var.get(), fg=self.TXT)
@@ -5173,7 +5221,14 @@ class RefilingApp:
         roots = rf_extra_roots_load(folder) if folder else []
         self._extra_root = roots
         self.extra_root_var = roots[0] if roots else ""
-        link.configure(text=(self.extra_root_var or "未指定 · 点击设置"))
+        auto = [x for x in (getattr(self, "_auto_roots", []) or []) if os.path.isdir(x)]
+        if auto:
+            label = "本次候选 %d 处 · 仅本次使用" % len(auto)
+            if self.extra_root_var:
+                label += "（另有手工位置：" + os.path.basename(self.extra_root_var) + "）"
+            link.configure(text=label)
+        else:
+            link.configure(text=(self.extra_root_var or "未指定 · 点击设置"))
 
     def _offer_work_folder_before_scan(self, folder):
         """选好底稿文件夹后、扫描前，推测工作文件夹供本次搜索（默认全勾、不写台账）。
@@ -5257,11 +5312,11 @@ class RefilingApp:
         tk.Label(box, text="从台账或底稿链接中推测出以下疑似工作文件夹：",
                  bg=self.SURFACE, fg=self.TXT, font=(self.FONT, 10, "bold"),
                  anchor="w").pack(fill="x", padx=12, pady=(10, 4))
-        hint = ("这些路径只是程序推测，可能不是真正的附件目录。请核对后勾选；\n"
-                "若不对或不全，点「手工指定」添加实际存放附件的文件夹。\n"
-                "仅用于本次搜索，不会保存设置；范围越宽耗时越长。") if multi else \
-               ("这些路径只是程序推测，可能不是真正的附件目录。请核对后选择；\n"
-                "若不对或不全，点「手工指定」添加实际存放附件的文件夹。")
+        hint = ("这些位置从底稿链接与台账的源路径推测，用于找回断链附件，建议全勾；\n"
+                "不对或不全，点「手工指定」补充。\n"
+                "只用于本次搜索，不保存；范围越大越慢。") if multi else \
+               ("这些位置从底稿链接与台账的源路径推测，用于找回断链附件，建议保留；\n"
+                "不对或不全，点「手工指定」补充。")
         tk.Label(box, text=hint, bg=self.SURFACE, fg=self.TXT_DIM, font=self._note_font(),
                  anchor="w", justify="left").pack(fill="x", padx=12)
         vvars = []
@@ -5309,27 +5364,71 @@ class RefilingApp:
         return result["value"]
 
     def pick_extra_root(self):
+        """主界面「补充位置」入口。
+
+        推测出的候选与扫描前一致：默认全勾、只用于本次搜索、不写台账；
+        点「手工指定」才打开目录框，仍只留一个并写台账（替换旧的）。
+        """
         folder = getattr(self, "_scan_folder", "") or self.folder_var.get().strip()
         initial = self.extra_root_var if getattr(self, "extra_root_var", "") else folder
-        d = self._pick_work_folder(folder, initial)
-        if d is None:
+        candidates = []
+        if folder and os.path.isdir(folder):
+            try:
+                paths = rf_peek_link_paths(folder, self.subdir_var.get())
+            except Exception:
+                paths = []
+            candidates = rf_guess_work_folders(folder, paths)
+        if candidates:
+            if len(candidates) == 1:
+                c = candidates[0]
+                yes = messagebox.askyesno(
+                    APP_NAME,
+                    "从台账或底稿链接中推测出一个疑似工作文件夹：\n\n" + c +
+                    "\n\n这只是推测路径，可能不是真正的附件目录。是否用于本次搜索？\n"
+                    "（仅本次使用，不会保存设置；若不是实际文件夹，选「否」后手工指定。）",
+                    parent=self.root)
+                if yes:
+                    self._auto_roots = [c]
+                    self._refresh_extra_root_link()
+                    self.log("本次搜索的候选位置：" + c + "（仅本次使用，不保存）")
+                    return
+            else:
+                chosen = self._choose_work_folder_dialog(candidates, multi=True)
+                if chosen == "__cancel__":
+                    return
+                if chosen is not None:
+                    chosen = [x for x in chosen if isinstance(x, str)]
+                    self._auto_roots = chosen
+                    self._refresh_extra_root_link()
+                    self.log("本次搜索的候选位置：%s（仅本次使用，不保存）" %
+                             ("、".join(chosen) if chosen else "未选择"))
+                    return
+            # 单候选选「否」或多候选点「手工指定」：继续走目录框
+        start = initial if initial and os.path.isdir(initial) else folder
+        if not start or not os.path.isdir(start):
+            start = os.path.expanduser("~")
+        d = filedialog.askdirectory(
+            title="选择当前项目工作文件夹（补充搜索位置，可选）", initialdir=start)
+        if not d:
             return
+        d = os.path.normpath(d)
         if folder and not os.path.isdir(folder):
             folder = ""
         if folder:
             roots = rf_extra_roots_save(folder, [d])
         else:
-            roots = [d]
+            roots = [d] if not rf_is_broad_folder(d) else []
+        if not roots:
+            return
         self._extra_root = roots
         self.extra_root_var = d
         self._refresh_extra_root_link()
-        self.log("补充搜索位置（当前项目工作文件夹）：" + d +
-                 "（仅移动/改名且内容未变；范围越宽耗时越长）")
+        self.log("补充搜索位置改为：" + d + "（手工指定，替换原位置）")
 
     def open_archive_dir(self):
         root = self.folder_var.get().strip()
         if not root or not os.path.isdir(root):
-            messagebox.showinfo(APP_NAME, "请先选择底稿文件夹。", parent=self.root)
+            rf_notice(self.root, "请先选择底稿文件夹。", kind="info")
             return
         path = os.path.join(root, ARCHIVE_DIR)
         try:
@@ -5351,14 +5450,14 @@ class RefilingApp:
     def open_folder(self):
         path = self.folder_var.get().strip()
         if not path or not os.path.isdir(path):
-            messagebox.showinfo(APP_NAME, "尚未选择有效的底稿文件夹。", parent=self.root)
+            rf_notice(self.root, "尚未选择有效的底稿文件夹。", kind="info")
             return
         os.startfile(path)
 
     def refresh_folder(self):
         path = self.folder_var.get().strip()
         if not path or not os.path.isdir(path):
-            messagebox.showinfo(APP_NAME, "请先选择有效的底稿文件夹。", parent=self.root)
+            rf_notice(self.root, "请先选择有效的底稿文件夹。", kind="info")
             return
         self.log("已刷新：" + path)
         self.start_scan()
@@ -5384,7 +5483,7 @@ class RefilingApp:
     def start_scan(self):
         folder = self.folder_var.get().strip()
         if not folder or not os.path.isdir(folder):
-            messagebox.showinfo(APP_NAME, "请先选择有效的底稿文件夹。", parent=self.root)
+            rf_notice(self.root, "请先选择有效的底稿文件夹。", kind="info")
             return
         if getattr(self, "_scanning", False):
             return
@@ -5618,6 +5717,72 @@ class RefilingApp:
             return
         self._finish_scan()
 
+    def _ask_missing_source_supplement(self, lines):
+        """自绘缺口弹窗：数字高亮 + 逐条清单 + 跳过/手工指定，返回是否手工指定。"""
+        win = tk.Toplevel(self.root)
+        win.title(APP_NAME + " · 补充搜索位置")
+        win.configure(bg=self.BG)
+        win.transient(self.root)
+        win.resizable(False, False)
+        box = tk.Frame(win, bg=self.SURFACE, highlightbackground=self.LINE,
+                       highlightthickness=1)
+        box.pack(fill="both", expand=True, padx=12, pady=12)
+        pad = {"padx": 16, "fill": "x"}
+
+        tk.Label(box, text="补充搜索位置", bg=self.SURFACE, fg=self.TXT,
+                 font=(self.FONT, 12, "bold"), anchor="w").pack(**pad, pady=(14, 8))
+        intro = tk.Frame(box, bg=self.SURFACE)
+        intro.pack(**pad)
+        tk.Label(intro, text="已在默认位置和候选位置中找回能找到的源文件。仍有 ",
+                 bg=self.SURFACE, fg=self.TXT, font=self._note_font(),
+                 anchor="w").pack(side="left")
+        n = tk.Label(intro, text=str(len(lines)), bg="#FBE9CC", fg=self.WARN_FG,
+                     font=(self.FONT, 11, "bold"), padx=6, pady=1)
+        n.pack(side="left")
+        tk.Label(intro, text=" 处链接没有找到对应源文件：", bg=self.SURFACE, fg=self.TXT,
+                 font=self._note_font(), anchor="w").pack(side="left")
+
+        lst = tk.Frame(box, bg="#F1F5F9", highlightbackground=self.LINE,
+                       highlightthickness=1)
+        lst.pack(**pad, pady=(10, 6))
+        for s in lines[:12]:
+            tk.Label(lst, text="· " + s, bg="#F1F5F9", fg=self.TXT,
+                     font=self._note_font(), anchor="w", justify="left").pack(
+                         fill="x", padx=10, pady=2)
+        if len(lines) > 12:
+            tk.Label(lst, text="· 等 %d 处" % len(lines), bg="#F1F5F9", fg=self.TXT_DIM,
+                     font=self._note_font(), anchor="w").pack(fill="x", padx=10, pady=2)
+
+        tk.Label(box, text="是否手工指定一个工作文件夹，再搜索一次？", bg=self.SURFACE,
+                 fg=self.TXT, font=self._note_font(), anchor="w").pack(**pad, pady=(6, 6))
+        bf = tk.Frame(box, bg=self.SURFACE)
+        bf.pack(**pad, pady=(4, 6))
+        result = {"value": False}
+
+        def finish(v):
+            result["value"] = bool(v)
+            win.destroy()
+
+        self._outline_btn(bf, "跳过", lambda: finish(False)).pack(side="left")
+        self._accent_btn(bf, "手工指定", lambda: finish(True)).pack(side="right")
+        tk.Label(box, text="跳过后这些行保持断链状态，可回主界面双击该行修复。",
+                 bg=self.SURFACE, fg=self.TXT_DIM, font=self._note_font(),
+                 anchor="w", justify="left").pack(**pad, pady=(6, 12))
+
+        win.update_idletasks()
+        px = self.root.winfo_rootx() + self.root.winfo_width() // 2
+        py = self.root.winfo_rooty() + self.root.winfo_height() // 2
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+        x = max(0, min(px - w // 2, sw - w))
+        y = max(0, min(py - h // 2, sh - h))
+        win.geometry("+%d+%d" % (x, y))
+        win.grab_set()
+        win.lift()
+        win.focus_force()
+        self.root.wait_window(win)
+        return result["value"]
+
     def _offer_missing_source_supplement(self, state):
         """扫描后若有断链缺口：逐条列出并询问是否手工指定再搜一轮。
 
@@ -5635,17 +5800,7 @@ class RefilingApp:
         lines = ["%s · %s → %s" % (fn, r.get("cell") or "（未知单元格）",
                                   r.get("attach") or "（未知文件）")
                  for fn, r in remaining_rows]
-        shown = "\n".join("  · " + s for s in lines[:12])
-        if len(lines) > 12:
-            shown += "\n  · 等 %d 处" % len(lines)
-        answer = messagebox.askyesno(
-            APP_NAME,
-            "已在默认位置和候选位置中找回能找到的源文件。\n"
-            "仍有 %d 处链接没有找到对应源文件：\n\n%s\n\n"
-            "是否手工指定一个工作文件夹，再搜索一次？\n"
-            "（选「否」跳过后，这些行保持断链，可回主界面双击该行修复。）"
-            % (len(remaining_rows), shown),
-            parent=self.root)
+        answer = self._ask_missing_source_supplement(lines)
         if not answer:
             self.log("已跳过补充搜索：%d 处断链行保持断链状态。" % len(remaining_rows))
             return
@@ -5657,7 +5812,7 @@ class RefilingApp:
             return
         d = os.path.normpath(d)
         if rf_is_broad_folder(d):
-            messagebox.showinfo(APP_NAME, rf_broad_folder_message(d), parent=self.root)
+            rf_notice(self.root, rf_broad_folder_message(d), kind="info")
             return
         roots = rf_extra_roots_save(folder, [d])  # 手工只留一个，替换旧的
         self._extra_root = roots
@@ -5814,9 +5969,7 @@ class RefilingApp:
                                if any(r.get("state") == "legacy" for r in f["rows"])})
         if legacy_files:
             self.log("老格式底稿 %d 份，仅列出链接供查看，不归集、不改动原件。" % len(legacy_files))
-            messagebox.showinfo(
-                APP_NAME,
-                "检测到 %d 份老格式底稿（.xls/.xlsb/.doc）：\n%s\n\n"
+            rf_notice(self.root, "检测到 %d 份老格式底稿（.xls/.xlsb/.doc）：\n%s\n\n"
                 "这些底稿的链接已列出供查看，本次不归集、不改动原件。\n\n"
                 "请回到鼎信诺重新导出底稿，再扫描一次：\n"
                 "1. 系统配置 → 会计报表和实质性底稿：项目默认底稿格式设为 xlsx。\n"
@@ -5825,8 +5978,7 @@ class RefilingApp:
                 "3. 用新导出的底稿替换旧文件后，重新扫描。\n\n"
                 "点「确定」继续查看结果；老格式底稿保持跳过，不处理。"
                 % (len(legacy_files), "\n".join("  · " + n for n in legacy_files[:8]) +
-                   ("\n  · 等 %d 份" % len(legacy_files) if len(legacy_files) > 8 else "")),
-                parent=self.root)
+                   ("\n  · 等 %d 份" % len(legacy_files) if len(legacy_files) > 8 else "")), kind="info")
         # 断链缺口弹窗（逐条列出底稿·单元格→文件名，跳过/手工指定）
         self._offer_missing_source_supplement(state)
         self._has_result = True
@@ -5879,7 +6031,7 @@ class RefilingApp:
 
     # ---------- 设置 / 归档人 / 归档历史 ----------
     def on_settings(self):
-        messagebox.showinfo(APP_NAME, "设置面板将在后续版本接入。", parent=self.root)
+        rf_notice(self.root, "设置面板将在后续版本接入。", kind="info")
 
     def on_archivist(self):
         """设置归档人真实姓名；留空恢复为未指定，按钮回到「归档人」。"""
@@ -5928,10 +6080,7 @@ class RefilingApp:
         history_dir = rf_ledger_dir(folder) if folder else ""
         oplog = os.path.join(history_dir, OPLOG_FILE) if history_dir else ""
         if not oplog or not os.path.exists(oplog):
-            messagebox.showinfo(
-                APP_NAME,
-                "当前底稿还没有归档操作记录。\n请先选择底稿文件夹，并完成一次归集或修复。",
-                parent=self.root)
+            rf_notice(self.root, "当前底稿还没有归档操作记录。\n请先选择底稿文件夹，并完成一次归集或修复。", kind="info")
             return
         try:
             with open(oplog, encoding="utf-8") as f:
@@ -6147,11 +6296,11 @@ class RefilingApp:
         self.log("已打开归档历史：" + history_dir)
 
     def on_about(self):
-        messagebox.showinfo(
-            f"关于 {APP_NAME}",
+        rf_notice(self.root,
             f"{APP_NAME} v{VERSION}\n链接归集 · 审计底稿附件归档\n\n"
             "已实装扫描、清单、复制、改写与校验。\n"
-            "归档操作记录留痕在 附件\\_history。", parent=self.root)
+            "归档操作记录留痕在 附件\\_history。",
+            kind="info", title=f"关于 {APP_NAME}")
 
     def on_readme(self):
         webbrowser.open(README_URL)
@@ -6201,9 +6350,7 @@ class RefilingApp:
     def _handle_update_found(self, manifest, latest):
         if rf_manifest_draft(manifest):
             self.log("发现规划版本 %s，但该版本尚未发布。" % latest)
-            messagebox.showinfo(APP_NAME,
-                                "%s 尚未发布，暂不能下载。\n可前往发布页查看后续版本。" % latest,
-                                parent=self.root)
+            rf_notice(self.root, "%s 尚未发布，暂不能下载。\n可前往发布页查看后续版本。" % latest, kind="info")
             return
         choice = self._ask_update_choice(latest)
         if choice == "download":
@@ -6294,8 +6441,7 @@ class RefilingApp:
                 # 未扫描时直接扫描并打开，让「打开链接清单」按钮立即可用
                 self.start_scan()
                 return
-            messagebox.showinfo(APP_NAME, "请先选择底稿文件夹。",
-                                parent=self.root)
+            rf_notice(self.root, "请先选择底稿文件夹。", kind="info")
             return
         if self.preview_window is not None:
             try:
@@ -6644,12 +6790,10 @@ class RefilingApp:
     def _pick_name(self, iid, keep):
         row = self._row_state[iid]["row"]
         if row["state"] == "folder":
-            messagebox.showinfo(APP_NAME, "链接指向文件夹，源文件名不可更改。",
-                                parent=self.preview_window)
+            rf_notice(self.preview_window, "链接指向文件夹，源文件名不可更改。", kind="info")
             return
         if row["custom"].strip():
-            messagebox.showinfo(APP_NAME, "已键入自定义名称，请先清空再选链接显示文字 / 源文件名。",
-                                parent=self.preview_window)
+            rf_notice(self.preview_window, "已键入自定义名称，请先清空再选链接显示文字 / 源文件名。", kind="info")
             return
         if row.get("picked") and row.get("keep") == keep:
             row["keep"] = "—"
@@ -6717,12 +6861,10 @@ class RefilingApp:
             return
         row = self._row_state[iid]["row"]
         if row["state"] == "folder":
-            messagebox.showinfo(APP_NAME, "链接指向文件夹，源文件名不可更改。",
-                                parent=self.preview_window)
+            rf_notice(self.preview_window, "链接指向文件夹，源文件名不可更改。", kind="info")
             return
         if row.get("picked") and row.get("keep") in ("显示名称", "附件名称"):
-            messagebox.showinfo(APP_NAME, "已勾选链接显示文字 / 源文件名，请先取消再编辑自定义名称。",
-                                parent=self.preview_window)
+            rf_notice(self.preview_window, "已勾选链接显示文字 / 源文件名，请先取消再编辑自定义名称。", kind="info")
             return
         x, y, w, h = bbox
         entry = tk.Entry(self.tree, bg="#FFFFFF", fg=self.TXT,
@@ -6901,8 +7043,7 @@ class RefilingApp:
             return
         row = st["row"]
         if row["state"] == "folder":
-            messagebox.showinfo(APP_NAME, "链接指向文件夹，源文件名不可更改。",
-                                parent=self.preview_window)
+            rf_notice(self.preview_window, "链接指向文件夹，源文件名不可更改。", kind="info")
             return
         fname = self.tree.item(st["parent"], "values")[0]
         origin = row.get("origin") or row.get("local") or ""
@@ -6912,7 +7053,7 @@ class RefilingApp:
             return
         doc_path = self._doc_path_for(fname)
         if not doc_path:
-            messagebox.showerror(APP_NAME, "找不到对应底稿文件。", parent=self.preview_window)
+            rf_notice(self.preview_window, "找不到对应底稿文件。", kind="error")
             return
         scan_root = getattr(self, "_scan_folder", "")
         if not self.ensure_docs_closed([doc_path], "改选源文件"):
@@ -6988,9 +7129,8 @@ class RefilingApp:
                 return False
             still = [p for p in locked if rf_doc_locked(p)]
             if still:
-                messagebox.showwarning(APP_NAME, "以下底稿仍被占用，未能继续：\n" +
-                                       "\n".join("· " + os.path.basename(p) for p in still),
-                                       parent=self.root)
+                rf_notice(self.root, "以下底稿仍被占用，未能继续：\n" +
+                                       "\n".join("· " + os.path.basename(p) for p in still), kind="warning")
                 return False
             return True
 
@@ -7030,10 +7170,8 @@ class RefilingApp:
             self.log("已协助关闭底稿：%s" % ("、".join(closed) if closed else "无"))
             left = [p for p in locked if rf_doc_locked(p)]
             if left:
-                messagebox.showwarning(APP_NAME,
-                                       "以下底稿仍无法关闭，请手动处理后重试：\n" +
-                                       "\n".join("· " + os.path.basename(p) for p in left),
-                                       parent=dlg)
+                rf_notice(dlg, "以下底稿仍无法关闭，请手动处理后重试：\n" +
+                                       "\n".join("· " + os.path.basename(p) for p in left), kind="warning")
                 return
             finish(True)
 
@@ -7144,13 +7282,12 @@ class RefilingApp:
                 tip += ("\n\n断链行需要先指定源文件：双击「链接所在位置」跳回主界面，\n"
                         "再双击该行打开修复面板。")
             tip += "\n\n若只需归集现有链接，请先勾选后再点「归集勾选」。"
-            messagebox.showinfo(APP_NAME, tip, parent=self.preview_window)
+            rf_notice(self.preview_window, tip, kind="info")
             return
         folder = getattr(self, "_scan_folder", None)
         data = getattr(self, "_scan_data", None)
         if not folder or not data:
-            messagebox.showinfo(APP_NAME, "没有可归集的真实底稿。\n请先用「扫描链接」选择底稿文件夹。",
-                                parent=self.preview_window)
+            rf_notice(self.preview_window, "没有可归集的真实底稿。\n请先用「扫描链接」选择底稿文件夹。", kind="info")
             return
         # 勾选行分三类：已归档且选了新名→改名落盘；已归档待同步→覆盖副本；其余→归集复制。
         # 已归档行只勾选、没选名字 → 不做事，静默跳过。
@@ -7306,7 +7443,7 @@ class RefilingApp:
             _body += "\n附件副本与台账已按外部变化同步。"
         _body += "\n详细过程可在「归档历史」中查看。"
         _body += notice
-        messagebox.showinfo(APP_NAME, _body, parent=self.root)
+        rf_notice(self.root, _body, kind="info")
 
 
 # ---------- 程序入口 ----------
@@ -7314,7 +7451,7 @@ def main():
     if Image is None:
         root = tk.Tk()
         root.withdraw()
-        messagebox.showerror(APP_NAME, "缺少 Pillow 依赖，无法绘制界面。")
+        rf_notice(root, "缺少 Pillow 依赖，无法绘制界面。")
         return
     root = tk.Tk()
     app = RefilingApp(root)
@@ -7329,11 +7466,9 @@ def main():
             if app.apply_startup_folder(startup_folder):
                 app.log("已按启动参数定位底稿文件夹。")
         else:
-            messagebox.showwarning(
-                APP_NAME,
+            rf_notice(root,
                 "启动参数指定的底稿文件夹不存在：\n" + startup_folder +
-                "\n\n请在界面中重新选择。",
-                parent=root)
+                "\n\n请在界面中重新选择。", kind="warning")
     root.protocol("WM_DELETE_WINDOW", app.on_closing)
     root.after(600, app.silent_check_update)
     root.after(800, app.prompt_archivist)

@@ -50,7 +50,7 @@ except ImportError:
     shell = shellcon = None
     COM_AVAILABLE = False
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 APP_NAME = "Re-Filing"
 _RF_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
@@ -88,6 +88,9 @@ _RF_SCAN_PROGRESS = {"phase": "", "done": 0, "total": 0, "detail": "",
                      "target": "", "reason": "", "indeterminate": False}
 # 手工指定后的补充搜索：独立进度快照，复用后台线程 + after 轮询，不占扫描进度窗
 _RF_SUPP_PROGRESS = {"done": False, "msg": "", "files": 0, "hit": 0, "error": ""}
+# 会话内已确认保留的疑似旧版：key → 外部 hash。只在本进程有效，重启后清空，
+# 让「外部源文件该更新成正确版本」这个问题重新回到用户面前。
+_RF_SUPPRESSED_OLD = {}
 _RF_CRASH_LOG = os.path.join(tempfile.gettempdir(), "Re-Filing_crash.log")
 _RF_RUN_DIR = os.path.join(os.path.expanduser("~"), "Documents", "Re-Filing")
 _RF_RUN_LOG = os.path.join(_RF_RUN_DIR, "run.log")
@@ -1324,7 +1327,8 @@ def rf_is_link_line(s):
 
 
 def rf_row_actionable(row):
-    """行是否开放勾选与命名：可归集行照旧，已归档行也开放（用于改归档名）。"""
+    """行是否开放勾选与命名：可归集行照旧，已归档行也开放（用于改归档名）。
+    疑似旧版同样开放勾选，归集前再逐条确认。"""
     return bool(row.get("check", False)) or row.get("state") == "archived"
 
 
@@ -1929,11 +1933,74 @@ def rf_history_digest(oplog_text):
     return "\n".join(reversed(entries)) if entries else "（尚无归档操作记录）"
 
 
+def rf_history_same_as(records):
+    """只读反查：当前版本内容与更早版本同源时，返回 {记录下标: 最早同源 ver}。
+
+    按附件名（含改名别名）分组；只给 ver 等于该附件当前最高 ver 的记录标注。
+    不改流水、不改 ver，纯显示层计算。"""
+    alias = {}
+    keys = []
+    for rec in records:
+        raw = re.sub(r"（[^）]*）\s*$", "", str(rec.get("arch") or "").strip())
+        parts = [x.strip() for x in raw.split("→") if x.strip()]
+        key = parts[-1].lower() if parts else ""
+        if len(parts) > 1:
+            old = parts[0].lower()
+            if old and old != key:
+                alias[old] = key
+        keys.append(key)
+
+    def resolve(k):
+        seen = set()
+        while k in alias and k not in seen:
+            seen.add(k)
+            k = alias[k]
+        return k
+
+    def ver_of(rec):
+        try:
+            return int(rec.get("ver", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    grouped = {}
+    for i, (rec, key) in enumerate(zip(records, keys)):
+        if key:
+            grouped.setdefault(resolve(key), []).append((i, rec))
+
+    out = {}
+    for items in grouped.values():
+        top = max((ver_of(rec) for _i, rec in items), default=0)
+        if not top:
+            continue
+        current = ""
+        for _i, rec in items:
+            if ver_of(rec) == top:
+                h = str(rec.get("new") or "").strip().lower()
+                if h:
+                    current = h
+        if not current:
+            continue
+        earliest = None
+        for _i, rec in items:
+            if str(rec.get("new") or "").strip().lower() == current:
+                v = ver_of(rec)
+                if v and (earliest is None or v < earliest):
+                    earliest = v
+        if earliest is not None and earliest < top:
+            for i, rec in items:
+                if ver_of(rec) == top:
+                    out[i] = earliest
+    return out
+
+
 def rf_history_raw(oplog_text, mark_display=False):
     """把 auditlog.jsonl 渲染成人话全文，供「操作记录明细」页只读展示。
     每条记录的字段全部显示，含写入工具、版本与更替时间。"""
     blocks = []
-    for rec in rf_history_records(oplog_text):
+    records = rf_history_records(oplog_text)
+    same_as = rf_history_same_as(records)
+    for idx, rec in enumerate(records):
         when = str(rec.get("at", "")).replace("T", " ")
         action = str(rec.get("action", ""))
         ver = rec.get("ver")
@@ -1941,6 +2008,9 @@ def rf_history_raw(oplog_text, mark_display=False):
             ver_text = ("v%d" % int(ver)) if ver not in (None, "") else "未记录"
         except (TypeError, ValueError):
             ver_text = str(ver)
+        origin = same_as.get(idx)
+        if origin:
+            ver_text += "（内容同 v%d）" % origin
         lines = ["%s　%s　%s" % (when, action, ver_text)]
         lines.append("　写入工具：%s" % str(rec.get("tool") or "未标注"))
         lines.append("　操作者：%s" % str(rec.get("by") or "未知用户"))
@@ -3667,9 +3737,19 @@ def rf_ledger_check(folder, idx=None, extra_roots=None):
                 continue
             digest, size, mtime = rf_file_sig(path, idx)
             if digest and digest != old_hash:
-                changes.append({"key": key, "kind": "replaced", "path": path,
-                                "new_hash": digest, "size": size, "mtime": mtime,
-                                "arch": it.get("arch", "")})
+                old_mtime = it.get("mtime") or 0
+                if _RF_SUPPRESSED_OLD.get(key) == digest:
+                    pass
+                elif old_mtime and mtime > old_mtime:
+                    changes.append({"key": key, "kind": "replaced", "path": path,
+                                    "new_hash": digest, "size": size, "mtime": mtime,
+                                    "old_hash": old_hash, "old_mtime": old_mtime,
+                                    "arch": it.get("arch", "")})
+                else:
+                    changes.append({"key": key, "kind": "suspected_old", "path": path,
+                                    "new_hash": digest, "size": size, "mtime": mtime,
+                                    "old_hash": old_hash, "old_mtime": old_mtime,
+                                    "arch": it.get("arch", "")})
             continue
         found = None
         if is_dir:
@@ -3750,6 +3830,8 @@ def rf_ledger_sync(folder, idx=None, extra_roots=None):
         _rf_trace("SYNC", n="%d/%d" % (i, len(changes)), k=ch.get("kind", ""),
                   f=os.path.basename(ch.get("path", "")))
         kind = ch["kind"]
+        if kind == "suspected_old":
+            continue
         cells = "、".join(it.get("refs", [])) or "—"
         disp = rf_ledger_display(ledger, it.get("refs", []), it.get("arch", ""))
         if kind == "replaced":
@@ -3769,6 +3851,7 @@ def rf_ledger_sync(folder, idx=None, extra_roots=None):
                     "内容标记：%s → %s" % (rf_mask_hash(old_hash), rf_mask_hash(new_hash)),
                     "内容标记完整：%s → %s" % (old_hash, new_hash),
                 ])
+            _RF_SUPPRESSED_OLD.pop(ch.get("key", ""), None)
             it.update(path=ch["path"], hash=new_hash, size=ch["size"],
                       mtime=ch["mtime"], synced=now, status="active")
         elif kind in ("renamed", "moved"):
@@ -3831,6 +3914,8 @@ def rf_ledger_row_status(folder, row, changes=None):
             ch = c
             break
     kind = ch.get("kind") if ch else it.get("status", "")
+    if kind == "suspected_old":
+        return ("外部源文件疑似旧版 · 待确认", "archived", True)
     if kind == "replaced":
         return ("外部内容已更新 · 待归集同步", "archived", True)
     if kind == "renamed":
@@ -3851,9 +3936,19 @@ def verdict_pending(row):
     return "待归集同步" in str(row.get("ledger_verdict", ""))
 
 
+def verdict_suspicious(row):
+    """该已归档行是否处于「外部源文件疑似旧版 · 待确认」状态。
+    已在归集前确认过的行带 susp_resolved 标记，不再按文案子串误判。"""
+    if row.get("susp_resolved"):
+        return False
+    return "疑似旧版" in str(row.get("ledger_verdict", ""))
+
+
 def row_tag(row):
-    """表格行 tag：待同步独立成一种醒目色，其余沿用状态色。"""
-    return "pending" if verdict_pending(row) else row.get("state", "ok")
+    """表格行 tag：待同步与疑似旧版独立醒目色，其余沿用状态色。"""
+    if verdict_pending(row) or verdict_suspicious(row):
+        return "pending"
+    return row.get("state", "ok")
 
 
 def row_needs_action(row):
@@ -4166,6 +4261,7 @@ class RefilingApp:
         self.tree = None
         self._row_state = {}
         self.log_notes = []
+        self._suspicious_changes = []
 
         self.setup_ui()
 
@@ -4870,7 +4966,7 @@ class RefilingApp:
             inner, text="扫描会跳过 _history 与归集目录；局域网源文件不可访问时默认不勾选",
             bg=self.SURFACE, fg="#8A8A8A", font=self._note_font())
         self.guide_note.pack()
-        self.guide_btn = self._accent_btn(inner, "打开链接清单", self.open_preview)
+        self.guide_btn = self._accent_btn(inner, "链接归集清单", self.open_preview)
         self.guide_btn.pack(pady=(14, 0))
         for w in (self.guide, inner, self.guide_icon, self.guide_title, self.guide_note):
             w.configure(cursor="hand2")
@@ -4905,11 +5001,23 @@ class RefilingApp:
             s_bottom, text="双击「断链」行可打开修复面板 · 归集结果将在此逐行更新",
             bg=self.SURFACE, fg="#8A8A8A", font=self._note_font())
         self.summary_note.pack(side="left")
-        self.summary_btn = self._accent_btn(s_bottom, "打开链接清单", self.open_preview)
+        self.summary_btn = self._accent_btn(s_bottom, "链接归集清单", self.open_preview)
         self.summary_btn.pack(side="right")
+
+        # 疑似旧版常驻入口：归集时逐条确认，关闭清单后仍可从这里重新打开
+        self.susp_bar = tk.Frame(self.summary, bg="#B3261E",
+                                 highlightbackground="#7F1D1D", highlightthickness=2,
+                                 cursor="hand2")
+        self.susp_label = tk.Label(
+            self.susp_bar, text="", bg="#B3261E", fg="#FFFFFF",
+            font=(self.FONT, 11, "bold"), cursor="hand2", anchor="w")
+        self.susp_label.pack(fill="x", padx=12, pady=9)
+        self.susp_label.bind("<Button-1>", lambda _e: self._open_from_summary())
+        self.susp_bar.bind("<Button-1>", lambda _e: self._open_from_summary())
 
         # 中间明细表（最后占满剩余空间）
         tbl = tk.Frame(self.summary, bg=self.SURFACE)
+        self.summary_tbl = tbl
         tbl.pack(fill="both", expand=True, side="top", padx=12, pady=(0, 2))
         scols = ("loc", "display", "action", "status")
         self.summary_tree = ttk.Treeview(tbl, columns=scols, show="headings",
@@ -4939,9 +5047,20 @@ class RefilingApp:
 
         self.guide.pack(fill="both", expand=True)
 
+    def _refresh_suspicious_bar(self):
+        n = len(getattr(self, "_suspicious_changes", []) or [])
+        if n:
+            self.susp_label.configure(
+                text="⚠ %d 条外部源文件疑似旧版 · 已勾选　归集时逐条确认　点击去看清单 →" % n)
+            self.susp_bar.pack(fill="x", side="top", padx=12,
+                               pady=(6, 0), before=self.summary_tbl)
+        else:
+            self.susp_bar.pack_forget()
+
     def show_summary(self, stats=None):
         self.guide.pack_forget()
         self.summary.pack(fill="both", expand=True)
+        self._refresh_suspicious_bar()
         self.summary_time.configure(text=time.strftime("%Y-%m-%d %H:%M:%S"))
         rows = [r for _f, rs in self.scan_files for r in rs]
         if not (getattr(self, "pending_only_var", None) and self.pending_only_var.get()):
@@ -4964,6 +5083,17 @@ class RefilingApp:
                 self.preview_window = None
         self._pending_broken_filter = broken_only
         self.open_preview()
+
+    def _close_preview_to_main(self):
+        """关闭链接归集清单并回到主界面；重复调用安全。"""
+        self.show_summary()
+        win = getattr(self, "preview_window", None)
+        self.preview_window = None
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
 
     def _hint_text(self):
         return ("点行首勾选归集　·　要改附件名：勾选链接显示文字 / 源文件名前的方框，或键入自定义名称　·　"
@@ -5015,6 +5145,10 @@ class RefilingApp:
             return "格式异常"
         if state == "archived":
             verdict = row.get("ledger_verdict") or ""
+            if row.get("susp_resolved") == "keep":
+                return "已留副本，外部源文件待更新"
+            if verdict_suspicious(row):
+                return "疑似旧版"
             if verdict_pending(row):
                 return "待同步"
             if verdict.startswith("外部内容已更新"):
@@ -6903,6 +7037,8 @@ class RefilingApp:
         # 断链缺口弹窗（逐条列出底稿·单元格→文件名，跳过/手工指定）
         self._offer_missing_source_supplement(state)
         self._has_result = True
+        self.scan_btn._br_text = "\u25b6  再次扫描"
+        self.scan_btn._br_repaint()
         self.update_status()
         self.show_summary()
         self.open_preview()
@@ -6916,6 +7052,8 @@ class RefilingApp:
             except Exception as exc:
                 self.log("外部源文件检测失败：" + str(exc))
                 return
+        self._suspicious_changes = [ch for ch in changes
+                                    if ch.get("kind") == "suspected_old"]
         # 把台账比对结论写回清单行；源文件有变动的行开放勾选，供归集时同步
         marked = 0
         pending = 0
@@ -6946,7 +7084,8 @@ class RefilingApp:
         except Exception:
             old_by_key = {}
         for kind, label in (("moved", "源文件已移动"), ("renamed", "源文件已改名"),
-                            ("replaced", "内容已更新"), ("missing", "源文件已删除")):
+                            ("replaced", "内容已更新"), ("suspected_old", "外部源文件疑似旧版"),
+                            ("missing", "源文件已删除")):
             rows = [ch for ch in changes if ch.get("kind") == kind]
             if not rows:
                 continue
@@ -6957,6 +7096,8 @@ class RefilingApp:
                 old = old_by_key.get(ch.get("key"), {})
                 if kind == "replaced":
                     line = "  · %s：源文件内容已换，附件副本待同步" % arch
+                elif kind == "suspected_old":
+                    line = "  · %s：外部源文件疑似旧版，附件副本已保留，请到主界面核对" % arch
                 elif kind == "renamed":
                     a = os.path.basename(str(old.get("path") or "")) or "原文件"
                     b = os.path.basename(str(ch.get("path") or "")) or "新文件"
@@ -6971,14 +7112,215 @@ class RefilingApp:
                 details.append(line)
             if len(rows) > 8:
                 details.append("  · 等 %d 项" % (len(rows) - 8))
-        suffix = ("以上变化仅做标记，未自动修改附件。" + "\n" +
-                  "如需同步，请在清单中勾选后点击「归集勾选」。") if pending else \
-                 "以上变化仅做标记，未自动修改附件。"
+        suffix = "以上变化仅做标记，未自动修改附件。"
+        if pending:
+            suffix += "\n如需同步，请在清单中勾选后点击「归集勾选」。"
+        if counts.get("suspected_old"):
+            suffix += "\n外部源文件疑似旧版已勾选，归集时会逐条确认是否覆盖附件副本。"
         summary = "外部源文件检测：" + when + "时，共 %d 项变化。\n%s\n%s" % (
             sum(counts.values()), "\n".join(parts), suffix)
         self.log(summary)
         rf_notice(self.root, "外部源文件检测\n扫描发现 %d 项变化：\n%s\n\n%s" % (
             sum(counts.values()), "\n".join(details), suffix), kind="info")
+
+    # ---------- 外部源文件疑似旧版：核对窗 ----------
+    @staticmethod
+    def _stamp_text(ts):
+        try:
+            return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts)))
+        except (TypeError, ValueError, OSError):
+            return "（未登记）"
+
+    def _suspicious_items(self):
+        """把疑似旧版变化展开成归集前确认要用的明细，读取台账登记信息。"""
+        folder = (self.folder_var.get() or getattr(self, "_scan_folder", "")).strip()
+        try:
+            ledger = rf_ledger_load(folder)
+        except Exception:
+            ledger = {"items": []}
+        by_key = {it.get("key"): it for it in ledger.get("items", [])}
+        out = []
+        for ch in getattr(self, "_suspicious_changes", []) or []:
+            it = by_key.get(ch.get("key"), {}) or {}
+            out.append({
+                "key": ch.get("key", ""),
+                "arch": os.path.basename(str(ch.get("arch") or "")) or "附件",
+                "cells": "、".join(it.get("refs", [])) or "—",
+                "src": ch.get("path", ""),
+                "ledger_mtime": it.get("mtime") or ch.get("old_mtime") or 0,
+                "ext_mtime": ch.get("mtime", 0),
+                "old_hash": ch.get("old_hash") or it.get("hash", ""),
+                "new_hash": ch.get("new_hash", ""),
+            })
+        return out
+
+    def _ask_suspicious_choice(self, row):
+        """归集前对单条疑似旧版弹确认，返回 keep / overwrite / cancel。"""
+        result = {"choice": "cancel"}
+        dlg = tk.Toplevel(self.root)
+        dlg.title("外部源文件疑似旧版 · 归集确认")
+        dlg.transient(self.root)
+        dlg.configure(bg=self.BG)
+        dlg.resizable(False, False)
+
+        def finish(choice):
+            result["choice"] = choice
+            dlg.destroy()
+
+        dlg.bind("<Escape>", lambda _e: finish("cancel"))
+
+        head = tk.Frame(dlg, bg=self.BG)
+        head.pack(fill="x", padx=16, pady=(14, 8))
+        tk.Label(head, text="外部源文件疑似旧版 · 归集确认", bg=self.BG, fg=self.TXT,
+                 font=(self.FONT, 12, "bold")).pack(anchor="w")
+        tk.Label(head,
+                 text="该外部源文件修改时间早于台账登记时间。附件副本暂未被替换，本行已勾选；"
+                      "请决定保留附件副本，还是用外部源文件覆盖（不可撤销）。",
+                 bg=self.BG, fg=self.TXT_DIM, font=self._note_font(),
+                 wraplength=560, justify="left", anchor="w").pack(anchor="w", pady=(6, 0))
+
+        detail = tk.Frame(dlg, bg=self.SURFACE, highlightbackground="#C8C8C8",
+                          highlightthickness=1)
+        detail.pack(fill="x", padx=16, pady=(8, 0))
+        vals = (
+            ("附件名", row["arch"]),
+            ("所在底稿", row["cells"]),
+            ("台账时间", self._stamp_text(row["ledger_mtime"])),
+            ("外部时间", self._stamp_text(row["ext_mtime"])),
+            ("源文件", rf_store_path(row["src"])),
+            ("台账 hash", row["old_hash"] or "（空）"),
+            ("外部 hash", row["new_hash"] or "（空）"),
+        )
+        for label, value in vals:
+            line = tk.Frame(detail, bg=self.SURFACE)
+            line.pack(fill="x", padx=10, pady=3)
+            tk.Label(line, text=label + "：", bg=self.SURFACE, fg=self.TXT_DIM,
+                     font=self._note_font(), width=10, anchor="w").pack(side="left")
+            tk.Label(line, text=value, bg=self.SURFACE, fg=self.TXT,
+                     font=self._note_font(), anchor="w", justify="left").pack(
+                         side="left", fill="x", expand=True)
+
+        foot = tk.Frame(dlg, bg=self.BG)
+        foot.pack(fill="x", padx=16, pady=(12, 14))
+        tk.Label(foot, text="保留：本次不归集该行，重启后仍会提示",
+                 bg=self.BG, fg=self.TXT_DIM, font=self._note_font()).pack(side="left")
+        self._outline_btn(foot, "取消归集", lambda: finish("cancel")).pack(side="right")
+        self._outline_btn(foot, "用外部源文件覆盖",
+                          lambda: finish("overwrite")).pack(side="right", padx=(0, 8))
+        self._accent_btn(foot, "保留已归档的较新版本",
+                         lambda: finish("keep")).pack(side="right", padx=(0, 8))
+
+        dlg.update_idletasks()
+        w = max(620, dlg.winfo_reqwidth())
+        h = max(360, dlg.winfo_reqheight())
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - h) // 2
+        dlg.geometry("%dx%d+%d+%d" % (w, h, max(0, x), max(0, y)))
+        dlg.grab_set()
+        dlg.focus_force()
+        dlg.wait_window()
+        return result["choice"]
+
+    def _confirm_suspicious_before_collect(self, checked):
+        """归集前逐条确认疑似旧版；返回 (剩余勾选, 已覆盖数, 是否取消)。"""
+        by_arch = {}
+        for item in self._suspicious_items():
+            by_arch.setdefault(item["arch"], item)
+        targets = []
+        for iid in checked:
+            row = self._row_state[iid]["row"]
+            arch = os.path.basename(str(row.get("attach") or ""))
+            item = by_arch.get(arch)
+            if item:
+                targets.append((iid, item))
+        if not targets:
+            return checked, 0, False
+        handled = set()
+        overwritten = 0
+        for iid, item in targets:
+            choice = self._ask_suspicious_choice(item)
+            if choice == "cancel":
+                return [x for x in checked if x not in handled], overwritten, True
+            if choice == "overwrite":
+                self._resolve_suspicious(item, keep=False)
+                overwritten += 1
+            else:
+                self._resolve_suspicious(item, keep=True)
+            handled.add(iid)
+        return [x for x in checked if x not in handled], overwritten, False
+
+    def _resolve_suspicious(self, row, keep):
+        """保留：附件不动，不写台账也不写流水；覆盖：copy2 外部→附件并更新台账、写流水。"""
+        folder = (self.folder_var.get() or getattr(self, "_scan_folder", "")).strip()
+        try:
+            ledger = rf_ledger_load(folder)
+        except Exception as exc:
+            rf_show_error(self.root, "处理疑似旧版", str(exc))
+            return
+        it = next((x for x in ledger.get("items", [])
+                   if x.get("key") == row["key"]), None)
+        if it is None:
+            rf_show_error(self.root, "处理疑似旧版", "台账中找不到对应条目，未做任何改动。")
+            return
+        arch = it.get("arch", "")
+        cells = "、".join(it.get("refs", [])) or "—"
+        disp = rf_ledger_display(ledger, it.get("refs", []), arch)
+        old_hash = it.get("hash", "")
+        new_hash = row["new_hash"]
+        if keep:
+            _RF_SUPPRESSED_OLD[row["key"]] = new_hash
+            note = "附件副本保持不动，本次不再提示。下次启动仍会提示，直到你把工作文件夹里的文件换成正确版本。"
+        else:
+            now = time.strftime("%Y-%m-%dT%H:%M:%S")
+            dst = os.path.join(folder, ARCHIVE_DIR, arch)
+            src = row["src"]
+            if not (arch and os.path.isfile(src) and os.path.isfile(dst)):
+                rf_show_error(self.root, "用外部源文件覆盖",
+                              "外部源文件或附件副本不存在，未做任何改动。")
+                return
+            shutil.copy2(src, dst)
+            _RF_SUPPRESSED_OLD.pop(row["key"], None)
+            it.update(path=src, hash=new_hash, size=os.path.getsize(src),
+                      mtime=row["ext_mtime"], synced=now, status="active")
+            rf_op_log(folder, "源文件内容已更新", [
+                "底稿位置：%s" % cells,
+                "显示名称：%s" % disp,
+                "附件名称：%s（已用外部版本替换）" % arch,
+                "源文件：%s" % rf_store_path(src),
+                "内容标记：%s → %s" % (rf_mask_hash(old_hash), rf_mask_hash(new_hash)),
+                "内容标记完整：%s → %s" % (old_hash, new_hash)])
+            note = "已按确认用外部版本覆盖附件副本。"
+            rf_ledger_save(folder, ledger)
+        self._suspicious_changes = [c for c in getattr(self, "_suspicious_changes", [])
+                                    if c.get("key") != row["key"]]
+        for _fname, rows in self.scan_files:
+            for r in rows:
+                if r.get("state") != "archived":
+                    continue
+                if os.path.basename(str(r.get("attach") or "")) != arch:
+                    continue
+                if keep:
+                    r["status"] = "已知外部源文件疑似旧版 · 附件副本保留"
+                else:
+                    r["status"] = "已同步到附件"
+                r["ledger_verdict"] = r["status"]
+                r["susp_resolved"] = "keep" if keep else "overwrite"
+                r["check"] = False
+        self._refresh_suspicious_bar()
+        self._populate_summary()
+        self._refresh_preview_rows_for_arch(arch)
+        self.log("疑似旧版处理：%s · %s" % (arch, note))
+
+    def _refresh_preview_rows_for_arch(self, arch):
+        """核对窗处理后同步刷新清单窗口里对应附件的行（窗口可能未打开）。"""
+        if getattr(self, "tree", None) is None:
+            return
+        for iid, st in list(getattr(self, "_row_state", {}).items()):
+            if st.get("kind") != "row":
+                continue
+            r = st["row"]
+            if os.path.basename(str(r.get("attach") or "")) == arch:
+                self._refresh_row(iid)
 
     # ---------- 设置 / 归档人 / 归档历史 ----------
     def on_feedback(self):
@@ -8292,6 +8634,13 @@ class RefilingApp:
                 self.tree.item(iid, open=False)
 
     def on_collect(self):
+        """点归集后无论执行结果如何，都关闭清单并回到主界面。"""
+        try:
+            self._on_collect_impl()
+        finally:
+            self._close_preview_to_main()
+
+    def _on_collect_impl(self):
         checked = self._checked_rows()
         _rf_trace("COLLECT_BEGIN", n=len(checked))
         if not checked:
@@ -8302,17 +8651,23 @@ class RefilingApp:
                 tip += ("\n\n断链行需要先指定源文件：双击「链接所在位置」跳回主界面，\n"
                         "再双击该行打开修复面板。")
             tip += "\n\n若只需归集现有链接，请先勾选后再点「归集勾选」。"
-            rf_notice(self.preview_window, tip, kind="info")
+            rf_notice(self.root, tip, kind="info")
             return
         folder = getattr(self, "_scan_folder", None)
         data = getattr(self, "_scan_data", None)
         if not folder or not data:
-            rf_notice(self.preview_window, "没有可归集的真实底稿。\n请先用「扫描链接」选择底稿文件夹。", kind="info")
+            rf_notice(self.root, "没有可归集的真实底稿。\n请先用「扫描链接」选择底稿文件夹。", kind="info")
+            return
+        # 疑似旧版照常勾选，真正归集前逐条确认；保留则取消该行，覆盖则直接按外部版本同步。
+        checked, susp_overwritten, cancel_collect = self._confirm_suspicious_before_collect(checked)
+        if cancel_collect:
+            self.log("已取消归集（疑似旧版确认）。")
             return
         # 勾选行分三类：已归档且选了新名→改名落盘；已归档待同步→覆盖副本；其余→归集复制。
         # 已归档行只勾选、没选名字 → 不做事，静默跳过。
         notice = ""
         sync_rows = []
+        sync_total = susp_overwritten
         picked = {}
         rename_items = []
         for iid in checked:
@@ -8336,7 +8691,7 @@ class RefilingApp:
                         rename_items.append({"fname": fname, "doc_path": doc_path,
                                              "row": row, "new_name": final})
                     continue
-                if verdict_pending(row):
+                if verdict_pending(row) or verdict_suspicious(row):
                     sync_rows.append(row)
                 continue
             if where:
@@ -8359,11 +8714,13 @@ class RefilingApp:
                 for row in sync_rows:
                     row["status"] = row["ledger_verdict"] = verdict_synced(row)
                     row["check"] = False
-                notes.append("同步外部更新 %d 项" % len(sync_rows))
+                sync_total += len(sync_rows)
             except Exception as exc:
                 self.log("同步失败：" + str(exc))
-                rf_show_error(self.preview_window, "同步", exc)
+                rf_show_error(self.root, "同步", exc)
                 return
+        if sync_total:
+            notes.append("同步外部更新 %d 项" % sync_total)
         # 第二类：已归档行改名——底稿 target 改指向、附件副本重命名、台账与人话记录同步
         if rename_items:
             _rf_trace("COLLECT_STEP", s="rf_rename_archived", n=len(rename_items))
@@ -8388,7 +8745,7 @@ class RefilingApp:
                     row["status"] = "已归档 · 已改名 → " + new_name
             except Exception as exc:
                 self.log("改名失败：" + str(exc))
-                rf_show_error(self.preview_window, "改名", exc)
+                rf_show_error(self.root, "改名", exc)
                 return
         # 第三类：普通归集行
         result = None
@@ -8406,7 +8763,7 @@ class RefilingApp:
                 rf_ledger_register(folder, result)
             except Exception as exc:
                 self.log("归集失败：" + str(exc))
-                rf_show_error(self.preview_window, "归集", exc)
+                rf_show_error(self.root, "归集", exc)
                 return
             if result["selected"]:
                 notes.append("新归集 %d 项" % result["selected"])
@@ -8446,15 +8803,7 @@ class RefilingApp:
             # 已归档行只勾选、没选名字：按设计不执行任何操作，也不打扰用户。
             self.log("勾选行没有可执行操作（已归档行需先选新名才会改名）。")
             return
-        # 归集/同步完成后回到主界面处理结果
-        self.show_summary()
-        win = self.preview_window
-        self.preview_window = None
-        if win is not None:
-            try:
-                win.destroy()
-            except tk.TclError:
-                pass
+        # 归集/同步完成后由 on_collect 统一退回主界面，这里只准备提示正文
         _body = "处理完成"
         for _n in notes:
             _body += "\n· " + _n

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Re-Filing — 审计底稿链接归集
 
-扫描 → 预览 → 复制 → ZIP 部件级改写 → 校验 → 清单；RF源文件变更记录留痕在 附件/_history。
+扫描 → 预览 → 复制 → ZIP 部件级改写 → 校验 → 清单；归档操作记录留痕在 附件/_history。
 """
 
 # ---------- 基础工具与 UI 底层 ----------
@@ -38,7 +38,7 @@ try:
 except ImportError:
     comtypes = auto = None
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 APP_NAME = "Re-Filing"
 
 # 扫描进度：单例操作，用模块级快照跨后台线程与 UI 轮询传递。
@@ -1076,8 +1076,7 @@ def rf_new_paths(rows, attach_dir):
     return plan
 
 
-HISTORY_FILE = "RF源文件变更记录.jsonl"
-OPLOG_FILE = "RF归档操作记录.txt"
+OPLOG_FILE = "auditlog.jsonl"
 ARCHIVIST_FILE = os.path.join(
     os.environ.get("USERPROFILE") or os.path.expanduser("~"),
     "Documents", APP_NAME, "archivist.json")
@@ -1115,99 +1114,22 @@ def rf_operator_label():
     return name or account
 
 
-def rf_op_log(folder, action, lines, when=None):
-    """追加一条人话操作记录。lines 为字符串列表，每行以两个全角空格缩进。
-    只追加，不覆盖，不解析。程序从不读取本文件。"""
-    if not folder:
-        return
-    history = os.path.join(folder, ARCHIVE_DIR, "_history")
-    os.makedirs(history, exist_ok=True)
-    path = os.path.join(history, OPLOG_FILE)
-    stamp = when or time.strftime("%Y-%m-%d %H:%M:%S")
-    with open(path, "a", encoding="utf-8") as f:
-        if f.tell():
-            f.write("\n")
-        f.write("%s　%s\n" % (stamp, action))
-        for ln in lines:
-            f.write("　%s\n" % ln)
-        f.write("　操作者：%s\n" % rf_operator_label())
+def rf_log_arch_key(arch):
+    """从人话附件名里取出干净的附件名，用于按附件追踪版本。"""
+    s = str(arch or "").strip()
+    if "→" in s:
+        s = s.split("→")[-1].strip()
+    return re.sub(r"（[^）]*）\s*$", "", s).strip()
 
 
-def rf_mask_hash(digest, n=16):
-    return (str(digest)[:n] + "…") if digest else "（空）"
-
-
-def rf_history_digest(oplog_text):
-    """把人话操作记录压成一句一条：中文时间 + 操作者 + 源文件变化。"""
-    entries = []
-    for block in re.split(r"(?m)^(?=\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})",
-                          oplog_text or ""):
-        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
-        if not lines:
-            continue
-        m = re.match(r"(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})", lines[0])
-        if not m:
-            continue
-        when = "%d年%d月%d日%d时%d分%d秒" % tuple(int(x) for x in m.groups())
-        fields = {}
-        for ln in lines[1:]:
-            if "：" in ln:
-                k, v = ln.split("：", 1)
-                fields[k.strip()] = v.strip()
-        action = lines[0].split("\u3000", 1)[-1].strip()
-        who = fields.get("操作者") or "未知用户"
-        actor = who + " "
-        cell = fields.get("底稿位置", "")
-        shown = fields.get("显示名称", "")
-        target = cell or shown or "该链接"
-        src = fields.get("源文件", "")
-        attach = fields.get("附件名称", "")
-        digest = fields.get("内容标记", "")
-        if "→" in src:
-            old, new = [x.strip() for x in src.split("→", 1)]
-            old_dir, old_name = os.path.split(old)
-            new_dir, new_name = os.path.split(new)
-            if old_name != new_name:
-                where = ("，位置从 %s 变更为 %s" % (old_dir, new_dir)) \
-                    if old_dir != new_dir else ""
-                verb = "更名为" if action == "源文件改名" else "变更为"
-                entries.append("%s，%s将 %s 的源文件从 %s %s %s%s。" %
-                               (when, actor,target, old_name, verb, new_name, where))
-            else:
-                entries.append("%s，%s将 %s 的源文件位置从 %s 变更为 %s（文件名 %s 未变）。" %
-                               (when, actor,target, old_dir, new_dir, old_name))
-        elif action == "源文件内容已更新" and "→" in digest:
-            entries.append("%s，%s更新了 %s 的附件内容（源文件路径未变）。" %
-                           (when, actor,target))
-        elif "附件名称" in fields and "→" in attach and "改名归档附件" == action:
-            old, new = [x.strip() for x in attach.split("→", 1)]
-            entries.append("%s，%s将 %s 的附件名从 %s 改为 %s（底稿链接指向同步改，链接显示文字未改）。" %
-                           (when, actor, target, old, new))
-        elif src:
-            entries.append("%s，%s为 %s 首次登记源文件 %s。" %
-                           (when, actor,target, os.path.basename(src)))
-        elif "→" in attach:
-            old, new = [x.strip() for x in attach.split("→", 1)]
-            if old in ("（无）", ""):
-                entries.append("%s，%s为 %s 新建附件 %s。" % (when, actor,target, new))
-            else:
-                entries.append("%s，%s将 %s 的附件从 %s 变更为 %s。" %
-                               (when, actor,target, old, new))
-        else:
-            entries.append("%s，%s处理了 %s 的附件。" % (when, actor,target))
-    return "\n".join(reversed(entries)) if entries else "（尚无归档操作记录）"
-
-
-def rf_history_append(history_dir, action, index, src, digest="", root=None):
-    """维护 _history 的单一记录文件：每个被索引位置只保留最新一条源文件信息。
-    源文件改名或内容变化后覆盖该位置的旧记录，旧信息不保留。"""
-    os.makedirs(history_dir, exist_ok=True)
-    path = os.path.join(history_dir, HISTORY_FILE)
-    record = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"),
-              "action": action, "index": index,
-              "name": os.path.basename(rf_resolve_path(src)), "hash": digest,
-              "path": rf_store_path(src)}
-    latest = {}
+def rf_op_log_state(path, arch):
+    """从现有流水读同一附件的最近版本信息，返回 (ver, created, updated, last_hash)。"""
+    ver = 0
+    created = ""
+    updated = ""
+    last_hash = ""
+    if not arch or not os.path.isfile(path):
+        return ver, created, updated, last_hash
     try:
         with open(path, encoding="utf-8") as f:
             for line in f:
@@ -1218,29 +1140,202 @@ def rf_history_append(history_dir, action, index, src, digest="", root=None):
                     rec = json.loads(line)
                 except ValueError:
                     continue
-                key = rec.get("index")
-                if not key:
+                if not isinstance(rec, dict):
                     continue
-                old = latest.get(key)
-                if old is None or str(rec.get("time", "")) >= str(old.get("time", "")):
-                    latest[key] = rec
+                if rf_log_arch_key(rec.get("arch", "")).lower() != arch:
+                    continue
+                h = str(rec.get("new") or "").strip()
+                if h:
+                    last_hash = h
+                try:
+                    v = int(rec.get("ver", 0) or 0)
+                except (TypeError, ValueError):
+                    v = 0
+                if v > ver:
+                    ver = v
+                if not created and rec.get("created"):
+                    created = str(rec["created"])
+                if rec.get("updated"):
+                    updated = str(rec["updated"])
+                elif not updated and rec.get("at"):
+                    updated = str(rec["at"])
     except OSError:
         pass
-    records = []
-    for key, rec in latest.items():
-        if key == index:
+    return ver, created, updated, last_hash
+
+
+def rf_op_log(folder, action, lines, when=None):
+    """追加一条结构化审计记录到 auditlog.jsonl（每行一条 JSON，UTF-8）。
+    lines 为「标签：值」字符串列表，转成字段；只追加，不覆盖。
+    同一附件按事件顺序维护 ver / created / updated，内容变化才递增版本。"""
+    if not folder:
+        return
+    history = os.path.join(folder, ARCHIVE_DIR, "_history")
+    os.makedirs(history, exist_ok=True)
+    path = os.path.join(history, OPLOG_FILE)
+    fields = {}
+    for ln in lines or []:
+        if "：" in ln:
+            k, v = str(ln).split("：", 1)
+            fields[k.strip()] = v.strip()
+    arch_text = fields.get("附件名称", "")
+    arch = rf_log_arch_key(arch_text).lower()
+    prior_ver, created, updated, last_hash = rf_op_log_state(path, arch)
+    at = when or time.strftime("%Y-%m-%dT%H:%M:%S")
+    mark = fields.get("内容标记完整", "") or fields.get("内容标记", "")
+    if "→" in mark:
+        old_hash, new_hash = [x.strip() for x in mark.split("→", 1)]
+    else:
+        old_hash, new_hash = "", str(mark).strip()
+    content_change = bool(new_hash) and new_hash != last_hash
+    ver = prior_ver + 1 if (prior_ver and content_change) else max(prior_ver, 1)
+    if not created:
+        created = at
+    if content_change or not updated:
+        updated = at
+    rec = {"at": at,
+           "tool": "Re-Filing v%s" % VERSION, "by": rf_operator_label(), "action": action,
+           "ver": ver, "created": created, "updated": updated,
+           "cell": fields.get("底稿位置", ""), "display": fields.get("显示名称", ""),
+           "arch": arch, "arch_text": arch_text, "src": fields.get("源文件", ""),
+           "old": old_hash, "new": new_hash, "note": ""}
+    for k in ("内容标记完整",):
+        fields.pop(k, None)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def rf_mask_hash(digest, n=16):
+    return (str(digest)[:n] + "…") if digest else "（空）"
+
+
+def rf_history_records(oplog_text):
+    """解析 auditlog.jsonl，返回逐条记录（坏行跳过）。"""
+    out = []
+    for line in (oplog_text or "").splitlines():
+        line = line.strip()
+        if not line:
             continue
-        p = rec.get("path", "")
-        if p and "%" not in p:
-            rec["path"] = rf_store_path(p)
-        records.append(rec)
-    records.append(record)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        for rec in records:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
-    return record
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            out.append(rec)
+    return out
+
+
+def rf_history_when(rec):
+    m = re.match(r"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})",
+                 str(rec.get("at", "")))
+    if m:
+        return "%d年%d月%d日%d时%d分%d秒" % tuple(int(x) for x in m.groups())
+    return str(rec.get("at", ""))
+
+
+def rf_history_digest(oplog_text):
+    """把 auditlog.jsonl 压成一句一条：中文时间 + 操作者 + 源文件变化。"""
+    entries = []
+    for rec in rf_history_records(oplog_text):
+        when = rf_history_when(rec)
+        action = str(rec.get("action", ""))
+        tool = str(rec.get("tool") or "")
+        try:
+            ver_text = (" v%d" % int(rec["ver"])) if rec.get("ver") not in (None, "") else ""
+        except (TypeError, ValueError):
+            ver_text = ""
+        actor = ("%s / 附件%s · " % (tool or "未知工具", ver_text.strip())) + \
+            str(rec.get("by") or "未知用户") + " "
+        cell = str(rec.get("cell", ""))
+        shown = str(rec.get("display", ""))
+        target = cell or shown or "该链接"
+        src = str(rec.get("src", ""))
+        attach = str(rec.get("arch", ""))
+        old, new = str(rec.get("old", "")), str(rec.get("new", ""))
+        if "→" in src:
+            old_path, new_path = [x.strip() for x in src.split("→", 1)]
+            old_dir, old_name = os.path.split(old_path)
+            new_dir, new_name = os.path.split(new_path)
+            if old_name != new_name:
+                where = ("，位置从 %s 变更为 %s" % (old_dir, new_dir)) \
+                    if old_dir != new_dir else ""
+                verb = "更名为" if action == "源文件改名" else "变更为"
+                entries.append("%s，%s将 %s 的源文件从 %s %s %s%s。" %
+                               (when, actor, target, old_name, verb, new_name, where))
+            else:
+                entries.append("%s，%s将 %s 的源文件位置从 %s 变更为 %s（文件名 %s 未变）。" %
+                               (when, actor, target, old_dir, new_dir, old_name))
+        elif action in ("源文件内容已更新", "替换", "受控替换") and (old or new):
+            entries.append("%s，%s将 %s 更替为 v%s（源文件路径未变）。" %
+                           (when, actor, target, str(rec.get("ver", "?"))))
+        elif action == "改名归档附件" and "→" in attach:
+            old_a, new_a = [x.strip() for x in attach.split("→", 1)]
+            entries.append("%s，%s将 %s 的附件名从 %s 改为 %s（底稿链接指向同步改，链接显示文字未改）。" %
+                           (when, actor, target, old_a, new_a))
+        elif src:
+            try:
+                vnum = int(rec.get("ver", 1) or 1)
+            except (TypeError, ValueError):
+                vnum = 1
+            if vnum > 1 and action == "归集":
+                entries.append("%s，%s将 %s 归档为 v%d（源文件 %s）。" %
+                               (when, actor, target, vnum, os.path.basename(src)))
+            else:
+                entries.append("%s，%s为 %s 首次登记源文件 %s。" %
+                               (when, actor, target, os.path.basename(src)))
+        elif "→" in attach:
+            old_a, new_a = [x.strip() for x in attach.split("→", 1)]
+            if old_a in ("（无）", ""):
+                entries.append("%s，%s为 %s 新建附件 %s。" % (when, actor, target, new_a))
+            else:
+                entries.append("%s，%s将 %s 的附件从 %s 变更为 %s。" %
+                               (when, actor, target, old_a, new_a))
+        else:
+            entries.append("%s，%s处理了 %s 的附件。" % (when, actor, target))
+    return "\n".join(reversed(entries)) if entries else "（尚无归档操作记录）"
+
+
+def rf_history_raw(oplog_text):
+    """把 auditlog.jsonl 渲染成人话全文，供「原始记录」页只读展示。
+    每条记录的字段全部显示，含写入工具、版本与更替时间。"""
+    blocks = []
+    for rec in rf_history_records(oplog_text):
+        when = str(rec.get("at", "")).replace("T", " ")
+        action = str(rec.get("action", ""))
+        ver = rec.get("ver")
+        try:
+            ver_text = ("v%d" % int(ver)) if ver not in (None, "") else "未记录"
+        except (TypeError, ValueError):
+            ver_text = str(ver)
+        lines = ["%s　%s　%s" % (when, action, ver_text)]
+        lines.append("　写入工具：%s" % str(rec.get("tool") or "未标注"))
+        lines.append("　操作者：%s" % str(rec.get("by") or "未知用户"))
+        for label, key in (("底稿位置", "cell"), ("显示名称", "display"),
+                           ("附件名称", "arch"), ("源文件", "src")):
+            v = str(rec.get(key, ""))
+            if v:
+                lines.append("　%s：%s" % (label, v))
+        arch_text = str(rec.get("arch_text", "") or rec.get("arch", ""))
+        if arch_text and arch_text != str(rec.get("arch", "")):
+            lines = [ln.replace("　附件名称：" + str(rec.get("arch", "")),
+                                "　附件名称：" + arch_text) for ln in lines]
+        old, new = str(rec.get("old", "")), str(rec.get("new", ""))
+        shown_old = rf_mask_hash(old) if old else ""
+        shown_new = rf_mask_hash(new) if new else ""
+        mark = ("%s → %s" % (shown_old, shown_new)) if shown_old and shown_new \
+            else (shown_new or shown_old)
+        lines.append("　内容标记：%s" % (mark or "（无）"))
+        created = str(rec.get("created", "")).replace("T", " ")
+        updated = str(rec.get("updated", "")).replace("T", " ")
+        if created:
+            lines.append("　首次登记：%s" % created)
+        if updated:
+            lines.append("　最近更替：%s" % updated)
+        note = str(rec.get("note", ""))
+        if note:
+            lines.append("　备注：%s" % note)
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
 
 
 # ---------- 发布页与更新检查 ----------
@@ -1400,7 +1495,6 @@ def rf_backup_files(doc_paths, history_dir, manifest, root=None):
         src = m.get("src", "")
         digest = rf_sha256(src) if os.path.isfile(src) else ""
         index = "%s#%s" % (m.get("file", ""), m.get("idx", ""))
-        rf_history_append(history_dir, "归集", index, src, digest, root)
         cell = m.get("cell_ref") or index
         arch = m.get("arch") or os.path.basename(src)
         disp = m.get("display") or arch
@@ -1410,6 +1504,7 @@ def rf_backup_files(doc_paths, history_dir, manifest, root=None):
             "附件名称：（无）→ %s" % arch,
             "源文件：%s" % rf_store_path(src),
             "内容标记：%s" % rf_mask_hash(digest),
+            "内容标记完整：%s" % digest,
         ])
 
 
@@ -1663,9 +1758,6 @@ def rf_repair_link(doc_path, row, new_path, root=None, siblings=None,
     history = os.path.join(attach, "_history")
     digest = rf_sha256(new_path) if os.path.isfile(new_path) else ""
     internal = rf_in_archive(new_path, doc_dir)
-    if not internal and write_log:
-        rf_history_append(history, "重指",
-                          row.get("ref_key") or row.get("src", "—"), new_path, digest, root)
     fname = os.path.basename(doc_path)
     target_rows = []
     if siblings:
@@ -1717,6 +1809,7 @@ def rf_repair_link(doc_path, row, new_path, root=None, siblings=None,
             arch_line,
             "源文件：%s → %s" % (rf_store_path(old_src) or "（无）", rf_store_path(new_path)),
             "内容标记：%s → %s" % (rf_mask_hash(old_hash), rf_mask_hash(digest)),
+            "内容标记完整：%s → %s" % (old_hash, digest),
         ])
 
     # 同一底稿内同源行统一生成一个新 Target
@@ -2165,10 +2258,6 @@ def rf_ledger_force_repoint(folder, fname, row, new_path, doc_path=None):
             deleted = old_file
         except OSError:
             deleted = ""
-    if not internal:
-        history = os.path.join(attach_dir, "_history")
-        index = row.get("ref_key") or row.get("src") or "—"
-        rf_history_append(history, "重指源文件", index, new_path, digest, folder)
     arch_text = "%s → %s" % (old_attach or "（无）", arch) if old_attach != arch else "%s（覆盖）" % arch
     rf_op_log(folder, "重指源文件", [
         "底稿位置：%s" % cell_ref,
@@ -2176,6 +2265,7 @@ def rf_ledger_force_repoint(folder, fname, row, new_path, doc_path=None):
         "附件名称：%s" % arch_text,
         "源文件：%s → %s" % (rf_store_path(old_path) or "（无）", rf_store_path(new_path)),
         "内容标记：%s → %s" % (rf_mask_hash(old_hash), rf_mask_hash(digest)),
+        "内容标记完整：%s → %s" % (old_hash, digest),
     ])
     return {"digest": digest, "arch": arch, "dst": dst,
             "copied": copied, "deleted": deleted}
@@ -2368,9 +2458,6 @@ def rf_ledger_sync(folder, idx=None, extra_roots=None):
             old_hash = it.get("hash", "")
             new_hash = ch.get("new_hash", "")
             if arch and os.path.isfile(ch["path"]) and os.path.isfile(dst):
-                rf_history_append(os.path.join(attach, "_history"), "替换",
-                                  it.get("refs", ["—"])[0] if it.get("refs") else "—",
-                                  ch["path"], new_hash, folder)
                 shutil.copy2(ch["path"], dst)
                 applied.append("替换：%s → 附件/%s（旧源文件已记录）" %
                                (os.path.basename(ch["path"]), arch))
@@ -2380,6 +2467,7 @@ def rf_ledger_sync(folder, idx=None, extra_roots=None):
                     "附件名称：%s（已用新内容替换）" % arch,
                     "源文件：%s" % rf_store_path(ch["path"]),
                     "内容标记：%s → %s" % (rf_mask_hash(old_hash), rf_mask_hash(new_hash)),
+                    "内容标记完整：%s → %s" % (old_hash, new_hash),
                 ])
             it.update(path=ch["path"], hash=new_hash, size=ch["size"],
                       mtime=ch["mtime"], synced=now, status="active")
@@ -2390,19 +2478,17 @@ def rf_ledger_sync(folder, idx=None, extra_roots=None):
             if ch.get("new_hash"):
                 it.update(hash=ch["new_hash"], size=ch["size"], mtime=ch["mtime"])
             it.update(synced=now, status="active")
-            ref = it.get("refs", ["—"])[0] if it.get("refs") else "—"
-            rf_history_append(os.path.join(attach, "_history"),
-                              "改名" if kind == "renamed" else "移动", ref,
-                              ch["path"], it.get("hash", ""), folder)
             new_hash = it.get("hash", "")
             hash_line = ("内容标记：%s" % rf_mask_hash(new_hash)) if new_hash == old_hash \
                 else ("内容标记：%s → %s" % (rf_mask_hash(old_hash), rf_mask_hash(new_hash)))
+            hash_full = ("内容标记完整：%s" % new_hash) if new_hash == old_hash \
+                else ("内容标记完整：%s → %s" % (old_hash, new_hash))
             src_line = "源文件：%s → %s" % (rf_store_path(before) or "（无）",
                                          rf_store_path(ch["path"]))
             common = ["底稿位置：%s" % cells,
                       "显示名称：%s" % it.get("arch", ""),
                       "附件名称：%s" % it.get("arch", ""),
-                      src_line, hash_line]
+                      src_line, hash_line, hash_full]
             if kind == "moved":
                 applied.append("位置变更：%s → %s（历史外部信息已同步）" %
                                (rf_store_path(before), rf_store_path(ch["path"])))
@@ -2635,6 +2721,7 @@ def rf_rename_archived(folder, rename_rows):
             "附件名称：%s" % pairs,
             "源文件：%s" % (rf_store_path(src_now) or "（无）"),
             "内容标记：%s" % (rf_mask_hash(src_hash) or "（无）"),
+            "内容标记完整：%s" % src_hash,
         ])
     return {"rewritten": rewritten, "renamed": renamed,
             "cells": [r for refs in cells_by_old.values() for r in refs],
@@ -4130,11 +4217,9 @@ class RefilingApp:
         old_hash = row.get("ledger_hash") or row.get("hash") or ""
         old_src = row.get("origin") or row.get("local") or ""
         fixed_rows = []
-        log_indices = []
 
         def finish_one(r, info):
             old_attach = r.get("attach", "")
-            log_indices.append(r.get("ref_key") or r.get("src") or "—")
             r.update(attach=info["arch"], final=info["arch"],
                      target="附件\\" + info["arch"], keep="—", picked=False,
                      custom="", refs="1", repaired=True,
@@ -4162,11 +4247,6 @@ class RefilingApp:
 
         if fixed_rows:
             doc_dir = os.path.dirname(doc_path)
-            history = os.path.join(doc_dir, ARCHIVE_DIR, "_history")
-            if info["history"] != "—":
-                for index in log_indices:
-                    rf_history_append(history, "重指", index, path,
-                                      info["digest"], scan_root)
             cells = "、".join(rf_cell_ref(fname, r) for r in fixed_rows)
             new_attach = info["arch"]
             arch_line = ("附件名称：%s" % old_attach_name
@@ -4180,6 +4260,7 @@ class RefilingApp:
                                      rf_store_path(path)),
                 "内容标记：%s → %s" % (rf_mask_hash(old_hash),
                                      rf_mask_hash(info["digest"])),
+                "内容标记完整：%s → %s" % (old_hash, info["digest"]),
             ])
         win.destroy()
         self.log("[断链修复] %s\n新源文件：附件\\%s\n已同步 %d/%d 处同源链接\n源文件：%s\n留痕：%s" %
@@ -4192,7 +4273,7 @@ class RefilingApp:
             return
         scan_root = getattr(self, "_scan_folder", "")
         if not scan_root:
-            messagebox.showinfo(APP_NAME, "尚未选择底稿文件夹，无法更新RF源文件变更记录。", parent=win)
+            messagebox.showinfo(APP_NAME, "尚未选择底稿文件夹，无法更新归档操作记录。", parent=win)
             return
         doc_path = self._doc_path_for(fname)
         if not doc_path:
@@ -4854,7 +4935,7 @@ class RefilingApp:
                 _ledger, changes = rf_ledger_check(folder,
                                                    extra_roots=rf_extra_roots_load(folder))
             except Exception as exc:
-                self.log("RF源文件变更记录检测失败：" + str(exc))
+                self.log("外部源文件检测失败：" + str(exc))
                 return
         # 把台账比对结论写回清单行；源文件有变动的行开放勾选，供归集时同步
         marked = 0
@@ -4877,7 +4958,7 @@ class RefilingApp:
         if marked:
             self.log("清单状态：%d 条已归集链接已标注外部源文件比对结果。" % marked)
         if not changes:
-            self.log("RF源文件变更记录：%s未发现源文件变更。" % (when + "时"))
+            self.log("外部源文件检测：%s未发现源文件变更。" % (when + "时"))
             return
         parts = []
         for kind, label in (("replaced", "内容已更新"), ("renamed", "源文件已改名"),
@@ -4988,7 +5069,7 @@ class RefilingApp:
             nb.add(page, text=title)
 
         add_tab("操作记录", rf_history_digest(text))
-        add_tab("原始记录", text if text.strip() else "（空）", colored=True)
+        add_tab("原始记录", rf_history_raw(text) if text.strip() else "（空）", colored=True)
 
         win.update_idletasks()
         w = max(560, min(980, self.root.winfo_width() - 40))
@@ -5004,7 +5085,7 @@ class RefilingApp:
             f"关于 {APP_NAME}",
             f"{APP_NAME} v{VERSION}\n链接归集 · 审计底稿附件归档\n\n"
             "已实装扫描、清单、复制、改写与校验。\n"
-            "RF源文件变更记录留痕在 附件\\_history。", parent=self.root)
+            "归档操作记录留痕在 附件\\_history。", parent=self.root)
 
     def on_readme(self):
         webbrowser.open(README_URL)
@@ -5774,13 +5855,11 @@ class RefilingApp:
         old_hash = row.get("ledger_hash") or row.get("hash") or ""
         old_src = row.get("origin") or row.get("local") or ""
         fixed_rows = []
-        log_indices = []
 
         def apply_one(r):
             info = rf_repair_link(doc_path, r, path, scan_root,
                                   siblings=[r], write_log=False)
             old_attach = r.get("attach", "")
-            log_indices.append(r.get("ref_key") or r.get("src") or "—")
             name = info["arch"]
             r.update(attach=name, final=name, target="附件\\" + name,
                      keep="—", picked=False, custom="", refs="1", repaired=True,
@@ -5804,11 +5883,6 @@ class RefilingApp:
         info, total, fixed, _old_name = flow
         name = info["arch"]
         doc_dir = os.path.dirname(doc_path)
-        history = os.path.join(doc_dir, ARCHIVE_DIR, "_history")
-        if info["history"] != "—":
-            for index in log_indices:
-                rf_history_append(history, "重指", index, path,
-                                  info["digest"], scan_root)
         arch_line = ("附件名称：%s" % old_attach_name
                      if name == old_attach_name else
                      "附件名称：%s → %s" % (old_attach_name or "（无）", name))
@@ -5820,6 +5894,7 @@ class RefilingApp:
                                  rf_store_path(path)),
             "内容标记：%s → %s" % (rf_mask_hash(old_hash),
                                  rf_mask_hash(info["digest"])),
+            "内容标记完整：%s → %s" % (old_hash, info["digest"]),
         ])
         self.log("[改选源文件] %s\n新源文件：附件\\%s\n已同步 %d/%d 处同源链接\n源文件：%s\n留痕：%s" %
                  (name, info["arch"], fixed, total, path, info["history"]))

@@ -17,13 +17,20 @@ import tempfile
 import time
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, scrolledtext, ttk
+from ctypes import wintypes
 
 try:
     from PIL import Image, ImageDraw, ImageTk
 except ImportError:
     Image = ImageDraw = ImageTk = None
 
-VERSION = "0.0.13"
+try:
+    import comtypes
+    import comtypes.automation as auto
+except ImportError:
+    comtypes = auto = None
+
+VERSION = "0.0.14"
 APP_NAME = "Re-Filing"
 
 
@@ -209,6 +216,121 @@ COLLECTIBLE = {"ok", "renamed", "lan", "folder"}
 
 def rf_is_lan(path):
     return str(path).startswith("\\\\") or bool(re.match(r"^//[^/]", str(path)))
+
+
+# ---------- Excel 占用检测与精确关闭（COM） ----------
+_OBJID_NATIVEOM = -16
+_IID_IDISPATCH = comtypes.GUID("{00020400-0000-0000-C000-000000000046}") if comtypes else None
+_oleacc = ctypes.windll.oleacc if sys.platform == "win32" else None
+_user32 = ctypes.windll.user32 if sys.platform == "win32" else None
+if _oleacc and comtypes:
+    _oleacc.AccessibleObjectFromWindow.argtypes = [
+        wintypes.HWND, wintypes.DWORD, ctypes.POINTER(comtypes.GUID),
+        ctypes.POINTER(ctypes.c_void_p)]
+    _oleacc.AccessibleObjectFromWindow.restype = ctypes.HRESULT
+
+
+def rf_excel_lock_file(path):
+    """Office 打开文档时会在同目录留下 ~$ 锁文件；仅作快速预判。"""
+    d, n = os.path.split(os.path.abspath(path))
+    return os.path.join(d, "~$" + n)
+
+
+def rf_excel_doc_windows():
+    """枚举 EXCEL.EXE 的 EXCEL7 文档窗口，供 COM 取 Application。"""
+    if not _user32:
+        return []
+    cb = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    tops = []
+
+    def top_cb(hwnd, _lp):
+        buf = ctypes.create_unicode_buffer(64)
+        _user32.GetClassNameW(hwnd, buf, 64)
+        if buf.value != "XLMAIN":
+            return True
+        tops.append(hwnd)
+        return True
+
+    _user32.EnumWindows(cb(top_cb), 0)
+    docs = []
+
+    def child_cb(hwnd, _lp):
+        buf = ctypes.create_unicode_buffer(64)
+        _user32.GetClassNameW(hwnd, buf, 64)
+        if buf.value == "EXCEL7":
+            docs.append(hwnd)
+        return True
+
+    for top in tops:
+        _user32.EnumChildWindows(top, cb(child_cb), 0)
+    return docs
+
+
+def rf_excel_app(hwnd):
+    """从 EXCEL7 窗口取 Excel Application 动态对象，失败返回 None。"""
+    if not (_oleacc and comtypes):
+        return None
+    out = ctypes.c_void_p()
+    hr = _oleacc.AccessibleObjectFromWindow(
+        hwnd, wintypes.DWORD(_OBJID_NATIVEOM),
+        ctypes.byref(_IID_IDISPATCH), ctypes.byref(out))
+    if hr != 0 or not out.value:
+        return None
+    try:
+        unk = ctypes.cast(out, ctypes.POINTER(comtypes.IUnknown))
+        disp = unk.QueryInterface(auto.IDispatch)
+        dispid = disp.GetIDsOfNames("Application")[0]
+        return disp.Invoke(dispid, _invkind=auto.DISPATCH_PROPERTYGET)
+    except Exception:
+        return None
+
+
+def rf_excel_open_docs():
+    """返回 {normcase路径: (Application, workbook)}，只列真实打开的文档。"""
+    found = {}
+    for hwnd in rf_excel_doc_windows():
+        app = rf_excel_app(hwnd)
+        if app is None:
+            continue
+        try:
+            count = app.Workbooks.Count
+        except Exception:
+            continue
+        for i in range(1, count + 1):
+            try:
+                wb = app.Workbooks.Item(i)
+                full = wb.FullName
+            except Exception:
+                continue
+            if full:
+                found[os.path.normcase(os.path.abspath(full))] = (app, wb)
+    return found
+
+
+def rf_excel_close_doc(path):
+    """关闭指定底稿（SaveChanges=False），不动其它工作簿。返回是否成功。"""
+    docs = rf_excel_open_docs()
+    item = docs.get(os.path.normcase(os.path.abspath(path)))
+    if item is None:
+        return False
+    _app, wb = item
+    try:
+        wb.Close(SaveChanges=False)
+        return True
+    except Exception:
+        return False
+
+
+def rf_doc_locked(path):
+    """底稿是否被 Excel 打开：锁文件预判 + COM 精确核对。"""
+    if not os.path.isfile(rf_excel_lock_file(path)):
+        return False
+    if not comtypes:
+        return True
+    try:
+        return os.path.normcase(os.path.abspath(path)) in rf_excel_open_docs()
+    except Exception:
+        return True
 
 
 def rf_sha256(path):
@@ -1036,8 +1158,26 @@ def rf_verify(doc_rows, plan_by_file, attach_dir):
     return problems
 
 
-def rf_repair_link(doc_path, row, new_path, root=None):
-    """重指源文件：复制进附件夹，底稿链接改成指向附件副本；历史仍记外部源文件。"""
+def rf_repair_source_key(row):
+    """同源判定键：断链行按解析出的原始路径，已定位的按 found/origin。
+
+    同一底稿内指向同一个源文件的多处链接（Ctrl+K rels 与 HYPERLINK()
+    公式可能混用）归一化后落在这同一个键上，供批量重指一次性改写。
+    """
+    for key in ("local", "origin", "found"):
+        v = row.get(key)
+        if v and os.path.splitext(str(v))[1]:
+            return os.path.normcase(os.path.abspath(str(v)))
+    raw = row.get("raw")
+    return os.path.normcase(str(raw)) if raw else ""
+
+
+def rf_repair_link(doc_path, row, new_path, root=None, siblings=None):
+    """重指源文件：复制进附件夹，底稿内所有同源链接一并改成指向副本。
+
+    siblings 为该底稿的全部扫描行；与 row 同源判定键相同的行（含 rels
+    与 HYPERLINK 公式两种形态）都会被重指。历史仍只记被修复的源文件。
+    """
     if not zipfile.is_zipfile(doc_path):
         raise ValueError("底稿不是有效的 Office 文件")
     new_path = os.path.abspath(new_path)
@@ -1074,42 +1214,57 @@ def rf_repair_link(doc_path, row, new_path, root=None):
         else:
             shutil.copy2(new_path, dst)
 
-    kind = row.get("kind")
-    raw = row.get("raw")
-    rels_part = row.get("rels_part")
-    rid = row.get("rid")
-    part = row.get("part")
-    newt = rf_make_target(raw, dst, doc_dir)
-    if kind in ("formula", "field") and not newt.lower().startswith("file:"):
-        newt = newt.replace("/", "\\")
+    # 收集同一底稿内所有指向该源文件的行，统一生成一个新 Target
+    target_rows = []
+    if siblings:
+        key = rf_repair_source_key(row)
+        for r in siblings:
+            if r is row or rf_repair_source_key(r) == key:
+                target_rows.append(r)
+    if not target_rows:
+        target_rows = [row]
+    newt = rf_make_target(row.get("raw"), dst, doc_dir)
+
+    rel_changes = {}
+    part_changes = {}
+    for r in target_rows:
+        kind = r.get("kind")
+        part, raw = r.get("part"), r.get("raw")
+        if kind == "rel" and r.get("rels_part") and r.get("rid"):
+            t = newt
+            rel_changes[(r["rels_part"], r["rid"])] = t
+        elif kind in ("formula", "field") and part and raw:
+            t = newt
+            if not t.lower().startswith("file:"):
+                t = t.replace("/", "\\")
+            old_expr = r.get("expr") if kind == "formula" and r.get("expr") else raw
+            repl = '"%s"' % t if kind == "formula" else t
+            part_changes.setdefault(part, []).append((old_expr, repl))
+
     with zipfile.ZipFile(doc_path, "r") as z:
         data = {n: z.read(n) for n in z.namelist()}
     out = {}
     for name, b in data.items():
-        if kind == "rel" and name == rels_part and rid:
-            txt = b.decode("utf-8")
-            pattern = r'<Relationship\b[^>]*?\bId=["\']%s["\'][^>]*?/>' % re.escape(rid)
-            m = re.search(pattern, txt)
-            if not m:
-                raise ValueError("未找到对应关系 %s" % rid)
-            tag = re.sub(r'\bTarget=["\'][^"\']*["\']',
-                         lambda _m: 'Target="%s"' % xml_escape(newt), m.group(0), count=1)
-            txt = txt[:m.start()] + tag + txt[m.end():]
-            out[name] = txt.encode("utf-8")
-        elif kind in ("formula", "field") and name == part and raw:
-            txt = b.decode("utf-8")
-            old_expr = row.get("expr") if kind == "formula" and row.get("expr") else raw
-            repl = '"%s"' % newt if kind == "formula" else newt
-            txt = re.sub(rf_xml_pattern(old_expr), lambda _m: xml_escape(repl), txt, count=1)
-            out[name] = txt.encode("utf-8")
-        else:
+        rels_here = {k: v for k, v in rel_changes.items() if k[0] == name}
+        formulas_here = part_changes.get(name)
+        if not rels_here and not formulas_here:
             out[name] = b
+            continue
+        txt = b.decode("utf-8")
+        if rels_here:
+            txt = rf_rewrite_rels(txt, rels_here)
+        if formulas_here:
+            for old_expr, repl in formulas_here:
+                txt = re.sub(rf_xml_pattern(old_expr),
+                             lambda _m: xml_escape(repl), txt, count=1)
+        out[name] = txt.encode("utf-8")
     tmp = doc_path + ".rf_tmp"
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
         for n, b in out.items():
             z.writestr(n, b)
     os.replace(tmp, doc_path)
-    return {"history": history, "arch": arch, "dst": dst, "digest": digest}
+    return {"history": history, "arch": arch, "dst": dst, "digest": digest,
+            "fixed": len(target_rows)}
 
 
 def rf_collect(folder, scan_result, picked_rows, rename_scope=False):
@@ -1244,6 +1399,18 @@ def rf_ledger_repoint(folder, old_attach, fname, new_path, arch=None):
         it["key"] = digest
     rf_ledger_save(folder, ledger)
     return True
+
+
+def rf_ledger_force_repoint(folder, fname, row, new_path):
+    """强制重指源文件：只改台账登记的外部源路径与 hash，不动底稿链接和附件副本。"""
+    old_attach = str(row.get("attach") or "").strip()
+    digest, size, mtime = rf_file_sig(new_path)
+    arch = os.path.basename(old_attach or new_path)
+    rf_ledger_repoint(folder, old_attach, fname, new_path, arch=arch)
+    history = os.path.join(folder, ARCHIVE_DIR, "_history")
+    index = row.get("ref_key") or row.get("src") or "—"
+    rf_history_append(history, "重指源文件", index, new_path, digest, folder)
+    return {"digest": digest, "size": size, "mtime": mtime, "arch": arch}
 
 
 def rf_file_sig(path, idx=None):
@@ -1418,46 +1585,6 @@ def rf_ledger_sync(folder, idx=None):
     return ledger, changes, applied
 
 
-def rf_force_reset(folder, fname, row):
-    """以台账登记的当前外部源文件为准，强制覆盖附件副本并刷新台账与历史。
-
-    返回 dict：ok / message / arch / path / hash。外部源文件不存在时不改动副本。
-    """
-    ledger = rf_ledger_load(folder)
-    arch = os.path.basename(str(row.get("attach") or "").strip())
-    item = None
-    for it in ledger.get("items", []):
-        if os.path.basename(str(it.get("arch") or "")) == arch:
-            item = it
-            break
-    if item is None:
-        return {"ok": False, "message": "台账中未找到该附件的源文件记录"}
-    src = rf_resolve_path(item.get("path", ""))
-    if not src or not os.path.isfile(src):
-        return {"ok": False,
-                "message": "外部源文件不存在：%s\n附件副本已保留，未做任何改动。" % (src or "未登记")}
-    dst = os.path.join(folder, ARCHIVE_DIR, arch)
-    if not os.path.isfile(dst):
-        return {"ok": False, "message": "附件副本不存在：%s" % dst}
-    digest, size, mtime = rf_file_sig(src)
-    if not digest:
-        return {"ok": False, "message": "无法读取外部源文件 hash"}
-    tmp = dst + ".reset.tmp"
-    shutil.copy2(src, tmp)
-    os.replace(tmp, dst)
-    now = time.strftime("%Y-%m-%dT%H:%M:%S")
-    item.update(path=src, hash=digest, key=digest, size=size, mtime=mtime,
-                synced=now, status="active")
-    rf_ledger_save(folder, ledger)
-    history = os.path.join(folder, ARCHIVE_DIR, "_history")
-    os.makedirs(history, exist_ok=True)
-    ref = item.get("refs", ["—"])[0] if item.get("refs") else (fname or "—")
-    rf_history_append(history, "强制重置", ref, src, digest, folder)
-    return {"ok": True, "arch": arch, "path": src, "hash": digest,
-            "message": "已用外部源文件覆盖附件副本：\n%s\n\n附件：%s\nhash：%s" %
-                       (src, dst, digest)}
-
-
 def rf_ledger_row_status(folder, row, changes=None):
     """按台账判定一条已归集链接的当前状态，供清单显示外部源文件比对结果。
 
@@ -1497,6 +1624,11 @@ def rf_ledger_row_status(folder, row, changes=None):
 def verdict_pending(row):
     """该已归档行是否处于「源文件变动待同步」状态。"""
     return "待归集同步" in str(row.get("ledger_verdict", ""))
+
+
+def row_tag(row):
+    """表格行 tag：待同步独立成一种醒目色，其余沿用状态色。"""
+    return "pending" if verdict_pending(row) else row.get("state", "ok")
 
 
 def verdict_synced(row):
@@ -2312,7 +2444,8 @@ class RefilingApp:
                           ("broken", self.DANGER_FG), ("renamed", self.INFO_FG),
                           ("lan", self.WARN_FG), ("folder", self.INFO_FG),
                           ("archived", "#8A8A8A"), ("invalid", "#8A8A8A"),
-                          ("off", "#8A8A8A"), ("subdir", "#8A8A8A")):
+                          ("off", "#8A8A8A"), ("subdir", "#8A8A8A"),
+                          ("pending", "#C2410C")):
             self.summary_tree.tag_configure(state, foreground=fg)
         syscroll = _ZScrollbar(tbl, command=self.summary_tree.yview,
                                trough=self.SURFACE, thumb=self.BORDER)
@@ -2456,7 +2589,7 @@ class RefilingApp:
                     "", "end",
                     values=("%s · %s" % (fname, row["src"]), row["display"],
                             self._summary_action(row), self._short_status(row)),
-                    tags=(row["state"],))
+                    tags=(row_tag(row),))
                 self._summary_items[iid] = (fname, row)
 
     def _on_summary_double_click(self, event):
@@ -2502,7 +2635,7 @@ class RefilingApp:
                 "arc_exists": bool(arc and os.path.isfile(arc))}
 
     def open_link_detail(self, fname, row):
-        """非断链行双击：看 hash / 跳源文件 / 打开附件副本 / 强制重置。"""
+        """非断链行双击：看 hash / 跳源文件 / 打开附件副本 / 强制重指。"""
         if getattr(self, "_detail_win", None) is not None:
             try:
                 self._detail_win.lift()
@@ -2560,11 +2693,14 @@ class RefilingApp:
         self._outline_btn(foot, "打开附件副本", lambda: self._detail_open_arc(info)).pack(
             side="left", padx=6)
         self._outline_btn(foot, "关闭", win.destroy).pack(side="right")
-        self._accent_btn(foot, "强制重置",
-                         lambda: self._confirm_force_reset(fname, row, info, win)).pack(
-                             side="right", padx=(0, 8))
+        def force_repoint():
+            win.destroy()
+            self.open_repair_dialog(fname, row, mode="force")
+        self._accent_btn(foot, "强制重指", force_repoint).pack(
+            side="right", padx=(0, 8))
 
-        tk.Label(win, text="强制重置：按外部源文件当前内容覆盖附件副本，并更新登记 hash 与历史记录",
+        tk.Label(win, text="强制重指：从路径1（源文件夹）、路径2（附件文件夹）搜索结果中选定文件，"
+                           "或自选路径，重新指定台账登记的源文件；不改底稿链接、不覆盖附件副本",
                  bg=self.BG, fg=self.TXT_DIM, font=self._note_font()).pack(
                      fill="x", padx=16, pady=(0, 10))
 
@@ -2595,39 +2731,6 @@ class RefilingApp:
         os.startfile(info["arc"])
         self.log("[打开附件副本] " + info["arc"])
 
-    def _confirm_force_reset(self, fname, row, info, win):
-        if not info["src_exists"]:
-            messagebox.showinfo(APP_NAME,
-                                "外部源文件不存在，无法强制重置。\n附件副本已保留，不受影响。",
-                                parent=win)
-            return
-        ok = messagebox.askokcancel(
-            APP_NAME,
-            "强制重置会用外部源文件当前内容覆盖附件副本：\n\n"
-            "源文件：%s\n附件副本：%s\n\n"
-            "覆盖后登记 hash 与历史记录一并更新。确定继续？" %
-            (info["src"], info["arc"]), parent=win)
-        if not ok:
-            return
-        scan_root = getattr(self, "_scan_folder", "")
-        try:
-            result = rf_force_reset(scan_root, fname, row)
-        except Exception as exc:
-            self.log("[强制重置] 失败：" + str(exc))
-            messagebox.showerror(APP_NAME, "强制重置失败：\n" + str(exc), parent=win)
-            return
-        if not result["ok"]:
-            messagebox.showinfo(APP_NAME, result["message"], parent=win)
-            return
-        row["ledger_verdict"] = "已归档 · 外部源文件一致"
-        row["status"] = "已归档 · 外部源文件一致"
-        row["hash"] = result["hash"]
-        self._refresh_after_repair(row)
-        self.log("[强制重置] %s ← %s（hash %s）" %
-                 (result["arch"], result["path"], result["hash"][:16] + "…"))
-        messagebox.showinfo(APP_NAME, result["message"], parent=win)
-        win.destroy()
-
     def _update_stats(self, stats=None):
         if not hasattr(self, "stat_labels"):
             return
@@ -2644,7 +2747,8 @@ class RefilingApp:
             lbl.configure(text="%s %s" % (label, stats.get(key, "—")))
 
     # ---------- 断链修复 ----------
-    def open_repair_dialog(self, fname, row, prefill=None):
+    def open_repair_dialog(self, fname, row, prefill=None, mode=None):
+        force = mode == "force"
         if getattr(self, "_repair_win", None) is not None:
             try:
                 self._repair_win.lift()
@@ -2653,7 +2757,7 @@ class RefilingApp:
             except tk.TclError:
                 self._repair_win = None
         win = tk.Toplevel(self.root)
-        win.title("断链修复")
+        win.title("强制重指源文件" if force else "断链修复")
         win.configure(bg=self.BG)
         win.transient(self.root)
         win.resizable(False, False)
@@ -2663,7 +2767,7 @@ class RefilingApp:
 
         head = tk.Frame(win, bg=self.BG)
         head.pack(fill="x", padx=16, pady=(12, 6))
-        tk.Label(head, text="断链修复", bg=self.BG, fg=self.TXT,
+        tk.Label(head, text="强制重指源文件" if force else "断链修复", bg=self.BG, fg=self.TXT,
                  font=(self.FONT, 12, "bold")).pack(anchor="w")
         tk.Label(head, text="%s · %s" % (fname, row["src"]), bg=self.BG,
                  fg=self.TXT_DIM, font=self._note_font()).pack(anchor="w", pady=(2, 0))
@@ -2704,24 +2808,24 @@ class RefilingApp:
         sec1 = tk.Frame(win, bg=self.SURFACE, highlightbackground="#D5D5D5",
                         highlightthickness=1)
         sec1.pack(fill="x", padx=16, pady=(2, 6))
-        tk.Label(sec1, text="方式一　按 hash 自动搜索（源文件夹 + 附件文件夹）",
+        tk.Label(sec1, text="方式一　按 hash 自动搜索（路径1 源文件夹 + 路径2 附件文件夹）",
                  bg=self.SURFACE, fg=self.INFO_FG, font=(self.FONT, 9, "bold"),
                  anchor="w").pack(fill="x", padx=10, pady=(6, 2))
         tk.Label(sec1, text="未登记 hash：先按文件名找回源文件并现场补全 hash；"
                             "找不到才降级为「文件名+大小」候选（标注未校验）",
                  bg=self.SURFACE, fg=self.TXT_DIM,
                  font=self._note_font(), anchor="w").pack(fill="x", padx=10)
-        for caption, default in (("源文件夹", origin_dir),
-                                 ("附件文件夹", os.path.join(scan_root, ARCHIVE_DIR) if scan_root else "")):
+        for caption, default in (("路径1 源文件夹", origin_dir),
+                                 ("路径2 附件文件夹", os.path.join(scan_root, ARCHIVE_DIR) if scan_root else "")):
             r = tk.Frame(sec1, bg=self.SURFACE)
             r.pack(fill="x", padx=10, pady=2)
             tk.Label(r, text=caption, bg=self.SURFACE, fg=self.TXT_DIM,
-                     width=10, anchor="w", font=self._note_font()).pack(side="left")
+                     width=14, anchor="w", font=self._note_font()).pack(side="left")
             var = tk.StringVar(value=default)
             ttk.Entry(r, textvariable=var, style="LC.TEntry").pack(
                 side="left", padx=6, fill="x", expand=True)
             self._outline_btn(r, "浏览…", lambda v=var: self._pick_dir(v)).pack(side="left")
-            if caption == "源文件夹":
+            if caption.startswith("路径1"):
                 scope1_var = var
             else:
                 scope2_var = var
@@ -2749,7 +2853,7 @@ class RefilingApp:
         sec2 = tk.Frame(win, bg=self.SURFACE, highlightbackground="#D5D5D5",
                         highlightthickness=1)
         sec2.pack(fill="x", padx=16, pady=(2, 6))
-        tk.Label(sec2, text="方式二　手动指定文件", bg=self.SURFACE,
+        tk.Label(sec2, text="方式二　自选路径（手动指定文件）", bg=self.SURFACE,
                  fg=self.INFO_FG, font=(self.FONT, 9, "bold"),
                  anchor="w").pack(fill="x", padx=10, pady=(6, 2))
         r3 = tk.Frame(sec2, bg=self.SURFACE)
@@ -2769,12 +2873,18 @@ class RefilingApp:
 
         foot = tk.Frame(win, bg=self.BG)
         foot.pack(fill="x", padx=16, pady=(4, 12))
-        tk.Label(foot, text="修复只更新指向；附件随归集复制进「附件」夹，打包整个文件夹即完成归档",
+        foot_note = ("重指只更新台账登记的源文件路径与 hash，不改底稿链接、不覆盖附件副本；"
+                     "可从路径1/路径2搜索结果选，或自选路径"
+                     if force else
+                     "修复只更新指向；附件随归集复制进「附件」夹，打包整个文件夹即完成归档")
+        tk.Label(foot, text=foot_note,
                  bg=self.BG, fg=self.TXT_DIM, font=self._note_font()).pack(side="left")
         self._outline_btn(foot, "取消", win.destroy).pack(side="right")
-        self._accent_btn(foot, "应用修复",
-                         lambda: self._apply_repair(fname, row, path_var.get(), win)).pack(
-                             side="right", padx=(0, 8))
+        apply_cmd = (lambda: self._apply_force_repoint(fname, row, path_var.get(), win)
+                     if force else
+                     lambda: self._apply_repair(fname, row, path_var.get(), win))
+        self._accent_btn(foot, "应用重指" if force else "应用修复", apply_cmd).pack(
+            side="right", padx=(0, 8))
 
         win.update_idletasks()
         w, h = max(640, win.winfo_reqwidth()), win.winfo_reqheight()
@@ -2826,7 +2936,7 @@ class RefilingApp:
         for root in (scope1.strip(), scope2.strip()):
             if not root or not os.path.isdir(root):
                 continue
-            source = "源文件夹" if root == scope1.strip() else "附件文件夹"
+            source = "路径1" if root == scope1.strip() else "路径2"
             for full in rf_walk_files([root], include_archive=True):
                 if not os.path.isfile(full):
                     continue
@@ -2865,27 +2975,64 @@ class RefilingApp:
             messagebox.showerror(APP_NAME, "找不到对应底稿文件，无法修复。", parent=win)
             return
         scan_root = getattr(self, "_scan_folder", "")
+        # 同底稿内指向同一源文件的所有行（含 rels 与 HYPERLINK 公式）一起重指
+        siblings = []
+        for f, rows in self.scan_files:
+            if f == fname:
+                siblings = rows
+                break
+        key = rf_repair_source_key(row)
+        same_rows = [r for r in siblings
+                     if r is row or rf_repair_source_key(r) == key]
+        if not self.ensure_docs_closed([doc_path], "修复"):
+            return
         try:
-            info = rf_repair_link(doc_path, row, path, scan_root)
+            info = rf_repair_link(doc_path, row, path, scan_root, siblings=same_rows)
         except Exception as exc:
             self.log("修复失败：" + str(exc))
             messagebox.showerror(APP_NAME, "修复失败：\n" + str(exc), parent=win)
             return
         name = info["arch"]
-        old_attach = row.get("attach", "")
-        row.update(attach=name, final=name, target="附件\\" + name,
-                   keep="—", picked=False, custom="", refs="1", repaired=True,
-                   status="已修复 · 已归集到附件", state="archived", check=False,
-                   origin=path, found=name, hash=info["digest"])
-        if scan_root:
-            try:
-                rf_ledger_repoint(scan_root, old_attach, fname, path, arch=name)
-            except Exception as exc:
-                self.log("[断链修复] 台账同步失败：" + str(exc))
-        self._refresh_after_repair(row)
+        affected = info.get("fixed", 1)
+        for r in same_rows:
+            old_attach = r.get("attach", "")
+            r.update(attach=name, final=name, target="附件\\" + name,
+                     keep="—", picked=False, custom="", refs="1", repaired=True,
+                     status="已修复 · 已归集到附件", state="archived", check=False,
+                     origin=path, found=name, hash=info["digest"])
+            if scan_root:
+                try:
+                    rf_ledger_repoint(scan_root, old_attach, fname, path, arch=name)
+                except Exception as exc:
+                    self.log("[断链修复] 台账同步失败：" + str(exc))
+            self._refresh_after_repair(r)
         win.destroy()
-        self.log("[断链修复] %s → 附件\\%s（源：%s，备份：%s）" %
-                 (row["display"], name, path, info["history"]))
+        self.log("[断链修复] %s → 附件\\%s（%d 处同源链接，源：%s，备份：%s）" %
+                 (row["display"], name, affected, path, info["history"]))
+
+    def _apply_force_repoint(self, fname, row, path, win):
+        path = (path or "").strip()
+        if not path or not os.path.exists(path):
+            messagebox.showinfo(APP_NAME, "请先选择磁盘上真实存在的文件。", parent=win)
+            return
+        scan_root = getattr(self, "_scan_folder", "")
+        if not scan_root:
+            messagebox.showinfo(APP_NAME, "尚未选择底稿文件夹，无法更新源文件记录。", parent=win)
+            return
+        try:
+            info = rf_ledger_force_repoint(scan_root, fname, row, path)
+        except Exception as exc:
+            self.log("[强制重指源文件] 失败：" + str(exc))
+            messagebox.showerror(APP_NAME, "强制重指源文件失败：\n" + str(exc), parent=win)
+            return
+        status = "源文件已重指"
+        row.update(ledger_verdict=status, status=status, hash=info["digest"],
+                   ledger_hash=info["digest"], ledger_path=path)
+        self._refresh_after_repair(row)
+        self.log("[强制重指源文件] %s → %s（hash %s，底稿链接与附件副本未改动）" %
+                 (row["display"], path, (info["digest"] or "无")[:16] + "…" if info["digest"] else "无"))
+        win.destroy()
+
     def _refresh_after_repair(self, row):
         tree = getattr(self, "summary_tree", None)
         if tree is not None:
@@ -2894,7 +3041,7 @@ class RefilingApp:
                     tree.item(iid,
                               values=("%s · %s" % (fname, row["src"]), row["display"],
                                       self._summary_action(row), self._short_status(row)),
-                              tags=(row["state"],))
+                              tags=(row_tag(row),))
         self._update_stats()
         ptree = self.tree
         if ptree is not None:
@@ -2906,7 +3053,7 @@ class RefilingApp:
                                values=(row["src"], _pick_cell(row["display"]),
                                        _pick_cell(row["attach"]), _pick_cell(row["custom"], False),
                                        row["final"], row["status"], self._display_target(row)),
-                               tags=(row["state"],))
+                               tags=(row_tag(row),))
             self._repaint_checks()
             self.update_checked()
 
@@ -3032,6 +3179,15 @@ class RefilingApp:
 
     # ---------- 动作 ----------
     def select_folder(self):
+        messagebox.showinfo(
+            APP_NAME,
+            "选择归档的「财报底稿」文件夹前，请先确认：\n\n"
+            "1. 鼎信诺 → 系统配置 → 会计报表和实质性底稿 → 设置项目默认底稿格式为 xlsx"
+            "（做底稿前就要设置好）。\n"
+            "2. 鼎信诺 → 底稿归档 → 勾选「保留 Excel 自带公式」。\n"
+            "3. 此处选择归档的「财报底稿」文件夹。\n\n"
+            "点「确定」后继续选择文件夹。",
+            parent=self.root)
         path = filedialog.askdirectory(title="选择底稿文件夹", mustexist=True)
         if not path:
             return
@@ -3303,6 +3459,7 @@ class RefilingApp:
         tree.tag_configure("invalid", foreground="#8A8A8A")
         tree.tag_configure("archived", foreground="#8A8A8A")
         tree.tag_configure("subdir", foreground="#8A8A8A")
+        tree.tag_configure("pending", foreground="#C2410C")
         tree.tag_configure("lan", foreground=self.WARN_FG)
 
         yscroll = _ZScrollbar(table_frame, command=tree.yview,
@@ -3376,7 +3533,7 @@ class RefilingApp:
                                   values=(row["src"], _pick_cell(row["display"]),
                                           _pick_cell(row["attach"]), _pick_cell(row["custom"], False),
                                           row["final"], row["status"], self._display_target(row)),
-                                  tags=(row["state"],))
+                                  tags=(row_tag(row),))
                 self._row_state[iid] = {"kind": "row", "row": row, "checked": bool(row["check"]),
                                         "disabled": disabled, "parent": parent,
                                         "index": ri, "visible": True, "attached": True}
@@ -3512,7 +3669,7 @@ class RefilingApp:
         self.tree.item(iid, values=(row["src"], _pick_cell(row["display"]),
                                     _pick_cell(row["attach"]), _pick_cell(row["custom"], False),
                                     row["final"], row["status"], self._display_target(row)),
-                       tags=(row["state"],))
+                       tags=(row_tag(row),))
         self._update_pick_boxes(iid)
         self.update_checked()
 
@@ -3796,26 +3953,141 @@ class RefilingApp:
             messagebox.showerror(APP_NAME, "找不到对应底稿文件。", parent=self.preview_window)
             return
         scan_root = getattr(self, "_scan_folder", "")
+        siblings = []
+        for f, rows in self.scan_files:
+            if f == fname:
+                siblings = rows
+                break
+        key = rf_repair_source_key(row)
+        same_rows = [r for r in siblings
+                     if r is row or rf_repair_source_key(r) == key]
+        if not self.ensure_docs_closed([doc_path], "改选源文件"):
+            return
         try:
-            info = rf_repair_link(doc_path, row, path, scan_root)
+            info = rf_repair_link(doc_path, row, path, scan_root, siblings=same_rows)
         except Exception as exc:
             self.log("改选失败：" + str(exc))
             messagebox.showerror(APP_NAME, "改选失败：\n" + str(exc), parent=self.preview_window)
             return
         name = info["arch"]
-        old_attach = row.get("attach", "")
-        row.update(attach=name, final=name, target="附件\\" + name,
-                   keep="—", picked=False, custom="", refs="1", repaired=True,
-                   status="已修复 · 已归集到附件", state="archived", check=False,
-                   origin=path, found=name, local=path, hash=info["digest"])
-        if scan_root:
-            try:
-                rf_ledger_repoint(scan_root, old_attach, fname, path, arch=name)
-            except Exception as exc:
-                self.log("[改选源文件] 台账同步失败：" + str(exc))
-        self._refresh_after_repair(row)
-        self.log("[改选源文件] → 附件\\%s（源：%s，备份：%s）" %
-                 (name, path, info["history"]))
+        for r in same_rows:
+            old_attach = r.get("attach", "")
+            r.update(attach=name, final=name, target="附件\\" + name,
+                     keep="—", picked=False, custom="", refs="1", repaired=True,
+                     status="已修复 · 已归集到附件", state="archived", check=False,
+                     origin=path, found=name, local=path, hash=info["digest"])
+            if scan_root:
+                try:
+                    rf_ledger_repoint(scan_root, old_attach, fname, path, arch=name)
+                except Exception as exc:
+                    self.log("[改选源文件] 台账同步失败：" + str(exc))
+            self._refresh_after_repair(r)
+        self.log("[改选源文件] → 附件\\%s（%d 处同源链接，源：%s，备份：%s）" %
+                 (name, info.get("fixed", 1), path, info["history"]))
+    def ensure_docs_closed(self, paths, action="归集"):
+        """待写底稿被 Excel 打开时，给时间保存或按键直接关；返回是否可继续。
+
+        参照 ADL 的等待窗形态：倒计时轮询 +「我已关闭 / 取消 / 直接关闭」。
+        「直接关闭」二次确认后只关这些底稿（COM），不动用户其它工作簿。
+        """
+        paths = [p for p in dict.fromkeys(paths) if p and os.path.isfile(p)]
+        locked = [p for p in paths if rf_doc_locked(p)]
+        if not locked:
+            return True
+        result = {"value": False}
+
+        if comtypes is None:
+            if not messagebox.askokcancel(
+                    APP_NAME,
+                    "%s需要先改写以下底稿，但它们正被 Excel 打开：\n\n%s\n\n"
+                    "请先保存并关闭后再继续。" %
+                    (action, "\n".join("· " + os.path.basename(p) for p in locked)),
+                    parent=self.root):
+                self.log("%s已取消：底稿被 Excel 占用（缺少 COM 组件，无法协助关闭）。" % action)
+                return False
+            still = [p for p in locked if rf_doc_locked(p)]
+            if still:
+                messagebox.showwarning(APP_NAME, "以下底稿仍被占用，未能继续：\n" +
+                                       "\n".join("· " + os.path.basename(p) for p in still),
+                                       parent=self.root)
+                return False
+            return True
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("关闭底稿")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        page = ttk.Frame(dlg, padding=(16, 12))
+        page.pack(fill="both", expand=True)
+        ttk.Label(page, text="%s需要先改写以下底稿，它们正被 Excel 打开：" % action,
+                  wraplength=430, justify="left").pack(anchor="w")
+        names = "\n".join("· " + os.path.basename(p) for p in locked)
+        tk.Label(page, text=names, justify="left", anchor="w",
+                 foreground="#8a6d00", font=("Consolas", 9)).pack(anchor="w", pady=(8, 0))
+        ttk.Label(page, text="请先保存并关闭这些工作簿；也可点「直接关闭」由程序关闭（未保存的修改会丢失）。",
+                  wraplength=430, justify="left").pack(anchor="w", pady=(8, 0))
+        status = tk.Label(page, anchor="w", font=("Consolas", 9), foreground="#555555")
+        status.pack(anchor="w", fill="x", pady=(10, 2))
+
+        def finish(value):
+            tid = timer["id"]
+            if tid is not None:
+                try:
+                    dlg.after_cancel(tid)
+                except tk.TclError:
+                    pass
+            result["value"] = value
+            dlg.destroy()
+
+        def direct_close():
+            if not messagebox.askyesno(
+                    "直接关闭底稿",
+                    "将关闭以下底稿，未保存的修改会丢失：\n\n%s\n\n确认关闭？" % names,
+                    parent=dlg):
+                return
+            closed = [os.path.basename(p) for p in locked if rf_excel_close_doc(p)]
+            self.log("已协助关闭底稿：%s" % ("、".join(closed) if closed else "无"))
+            left = [p for p in locked if rf_doc_locked(p)]
+            if left:
+                messagebox.showwarning(APP_NAME,
+                                       "以下底稿仍无法关闭，请手动处理后重试：\n" +
+                                       "\n".join("· " + os.path.basename(p) for p in left),
+                                       parent=dlg)
+                return
+            finish(True)
+
+        bf = ttk.Frame(page)
+        bf.pack(fill="x", pady=(10, 0))
+        ttk.Button(bf, text="直接关闭", width=12, command=direct_close).pack(side="right")
+        ttk.Button(bf, text="我已关闭", width=10,
+                   command=lambda: finish(not any(rf_doc_locked(p) for p in locked))).pack(
+            side="right", padx=(0, 8))
+        ttk.Button(bf, text="取消", width=8,
+                   command=lambda: finish(False)).pack(side="right", padx=(0, 8))
+
+        deadline = time.monotonic() + 60
+        timer = {"id": None}
+
+        def poll():
+            if not any(rf_doc_locked(p) for p in locked):
+                finish(True)
+                return
+            left = max(0, int(deadline - time.monotonic() + 0.999))
+            status["text"] = "剩余 %d 秒 ｜ 底稿仍被 Excel 打开" % left
+            if left <= 0:
+                finish(False)
+                return
+            timer["id"] = dlg.after(500, poll)
+
+        dlg.protocol("WM_DELETE_WINDOW", lambda: finish(False))
+        dlg.grab_set()
+        poll()
+        self.root.wait_window(dlg)
+        ok = result["value"]
+        if not ok:
+            self.log("%s已取消：底稿仍被 Excel 占用。" % action)
+        return ok
+
     def _checked_rows(self):
         return [iid for iid, st in self._row_state.items()
                 if st["kind"] == "row" and st["checked"] and not st["disabled"]
@@ -3919,6 +4191,13 @@ class RefilingApp:
         # 第二类：普通归集行
         result = None
         if picked:
+            doc_paths = []
+            for f in data:
+                if (f["file"], 0) in picked or any(k[0] == f["file"] for k in picked):
+                    p = f.get("path") or os.path.join(folder, f["file"])
+                    doc_paths.append(p)
+            if not self.ensure_docs_closed(doc_paths, "归集"):
+                return
             try:
                 result = rf_collect(folder, data, picked, self.rename_scope_var.get())
                 rf_ledger_register(folder, result)

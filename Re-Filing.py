@@ -49,7 +49,7 @@ except ImportError:
     shell = shellcon = None
     COM_AVAILABLE = False
 
-VERSION = "0.3.7"
+VERSION = "0.3.8"
 APP_NAME = "Re-Filing"
 _RF_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
@@ -60,6 +60,8 @@ _RF_SCAN = {"cancel": None, "done": False, "data": None,
             "recovered": 0, "remaining": [], "search_roots": []}
 _RF_SCAN_PROGRESS = {"phase": "", "done": 0, "total": 0, "detail": "",
                      "target": "", "reason": "", "indeterminate": False}
+# 手工指定后的补充搜索：独立进度快照，复用后台线程 + after 轮询，不占扫描进度窗
+_RF_SUPP_PROGRESS = {"done": False, "msg": "", "files": 0, "hit": 0, "error": ""}
 
 
 class RFScanCancelled(Exception):
@@ -2917,6 +2919,40 @@ def rf_recovery_index(folder, extra_roots=None, idx=None):
     return {"idx": idx, "names": name_index}
 
 
+def rf_extend_recovery_index(search, folder, roots, known_roots=None, progress=None):
+    """把手工新指定的位置并入已有找回索引；只遍历新增目录，不重建默认大盘。
+
+    search 是扫描时建好的索引；known_roots 是它已覆盖的位置（自动候选 + 旧手工），
+    完全相同的目录不重复扫。手工目录按项目位置计入，允许同名找回，与默认大盘
+    只认登记 hash 的口径区分。progress(n) 可选，每遍历一个文件回调一次。
+    """
+    if not isinstance(search, dict) or "names" not in search:
+        return rf_recovery_index(folder, roots), 0
+    if "idx" not in search:
+        search["idx"] = rf_build_index(folder)
+    names = search["names"]
+    seen = {os.path.normcase(r) for r in (known_roots or [])}
+    added = []
+    for raw in roots or []:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        d = os.path.normpath(raw.strip())
+        k = os.path.normcase(d)
+        if k in seen or not os.path.isdir(d):
+            continue
+        seen.add(k)
+        added.append(d)
+    count = 0
+    for cand in rf_walk_files(added, include_archive=False):
+        count += 1
+        if progress is not None:
+            progress(count)
+        if rf_in_archive(cand, folder):
+            continue
+        names.setdefault(os.path.basename(cand).lower(), []).append((cand, False))
+    return search, count
+
+
 def rf_try_recover_row(folder, row, search):
     """用找回索引尝试找回单条断链行；成功就地更新行并返回 True。
 
@@ -5629,15 +5665,103 @@ class RefilingApp:
         self._refresh_extra_root_link()
         self.log("补充搜索位置改为：" + d + "（替换原手工位置）")
 
-        # 用新位置对剩余断链行再找回一轮（只读）
-        search = state.get("search_index") or rf_recovery_index(folder, [d])
-        extra_roots = list(state.get("search_roots") or []) + [d]
-        search = rf_recovery_index(folder, extra_roots)
-        hit = 0
-        for _fn, row in remaining_rows:
-            if rf_try_recover_row(folder, row, search):
-                hit += 1
+        # 只用新位置增量并入扫描时的索引，放后台线程并显示进度，避免界面无响应
+        self._run_supplement_search(state, remaining_rows, d)
+
+    def _open_supp_progress(self, root):
+        """补充搜索进度窗：只显示进度，不提供停止（后台只读且很快）。"""
+        win = tk.Toplevel(self.root)
+        win.title(APP_NAME + " · 正在补充搜索")
+        win.configure(bg=self.BG)
+        win.transient(self.root)
+        win.resizable(False, False)
+        box = tk.Frame(win, bg=self.SURFACE, highlightbackground="#D5D5D5",
+                       highlightthickness=1)
+        box.pack(fill="both", expand=True, padx=12, pady=12)
+        tk.Label(box, text="正在用新指定的位置查找断链源文件…", bg=self.SURFACE,
+                 fg=self.TXT, font=(self.FONT, 12, "bold"), anchor="w").pack(
+                     fill="x", padx=16, pady=(14, 6))
+        tk.Label(box, text=root, bg=self.SURFACE, fg=self.TXT,
+                 font=self._note_font(), anchor="w", justify="left",
+                 wraplength=580).pack(fill="x", padx=16)
+        self._supp_detail_var = tk.StringVar(value="准备查找…")
+        tk.Label(box, textvariable=self._supp_detail_var, bg=self.SURFACE,
+                 fg=self.TXT_DIM, font=self._note_font(), anchor="w",
+                 justify="left", wraplength=580).pack(fill="x", padx=16, pady=(4, 0))
+        self._supp_bar = ttk.Progressbar(box, mode="indeterminate", maximum=100)
+        self._supp_bar.pack(fill="x", padx=16, pady=(12, 4))
+        self._supp_bar.start(12)
+        tk.Label(box, text="这一步只读：不改动附件、不写台账。", bg=self.SURFACE,
+                 fg=self.TXT_DIM, font=self._note_font(), anchor="w",
+                 justify="left").pack(fill="x", padx=16, pady=(6, 2))
+        win.update_idletasks()
+        px = self.root.winfo_rootx() + self.root.winfo_width() // 2
+        py = self.root.winfo_rooty() + self.root.winfo_height() // 2
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        w, h = min(620, sw - 24), min(180, sh - 24)
+        x = max(0, min(px - w // 2, sw - w))
+        y = max(0, min(py - h // 2, sh - h))
+        win.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        win.grab_set()
+        win.lift()
+        win.focus_force()
+        self._supp_progress_win = win
+
+    def _poll_supp_progress(self):
+        p = _RF_SUPP_PROGRESS
+        try:
+            if getattr(self, "_supp_detail_var", None) is not None:
+                self._supp_detail_var.set(p.get("msg") or "正在查找…")
+        except tk.TclError:
+            pass
+        if not p.get("done"):
+            self.root.after(80, self._poll_supp_progress)
+            return
+        try:
+            self._supp_bar.stop()
+            self._supp_progress_win.destroy()
+        except (tk.TclError, AttributeError):
+            pass
+        self._supp_progress_win = None
+        if p.get("error"):
+            self.log("补充搜索失败：" + p["error"])
+            rf_show_error(self.root, "补充搜索", p["error"])
+            return
+        hit = p.get("hit", 0)
         self.log("补充搜索后再找回 %d 条；其余保持断链。" % hit)
+        self.show_summary()
+        self.open_preview()
+
+    def _run_supplement_search(self, state, remaining_rows, new_root):
+        """后台增量搜索：只遍历新指定目录并入已有索引，不重建默认大盘。"""
+        folder = state.get("folder", "")
+        base = state.get("search_index")
+        known = state.get("search_roots") or []
+        _RF_SUPP_PROGRESS.update({"done": False, "msg": "准备查找…", "files": 0,
+                                  "hit": 0, "error": ""})
+        self._open_supp_progress(new_root)
+
+        def tick(n):
+            _RF_SUPP_PROGRESS["msg"] = "已查看 %d 个文件…" % n
+            _RF_SUPP_PROGRESS["files"] = n
+
+        def work():
+            try:
+                search, scanned = rf_extend_recovery_index(
+                    base, folder, [new_root], known_roots=known, progress=tick)
+                hit = 0
+                for _fn, row in remaining_rows:
+                    if rf_try_recover_row(folder, row, search):
+                        hit += 1
+                _RF_SUPP_PROGRESS["hit"] = hit
+                _RF_SUPP_PROGRESS["msg"] = "已查看 %d 个文件，找回 %d 条。" % (scanned, hit)
+            except Exception as exc:
+                _RF_SUPP_PROGRESS["error"] = str(exc)
+            finally:
+                _RF_SUPP_PROGRESS["done"] = True
+
+        start_bg(work)
+        self.root.after(80, self._poll_supp_progress)
 
     def _finish_scan(self):
         state = dict(_RF_SCAN)

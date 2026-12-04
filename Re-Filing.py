@@ -23,7 +23,7 @@ try:
 except ImportError:
     Image = ImageDraw = ImageTk = None
 
-VERSION = "0.0.4"
+VERSION = "0.0.5"
 APP_NAME = "Re-Filing"
 
 
@@ -483,7 +483,7 @@ def rf_status_text(state):
     return {"ok": "可归集", "renamed": "断链 · 源文件已改名", "broken": "断链",
             "folder": "文件夹 · 名称不可改", "lan": "局域网 · 仅复制",
             "archived": "已在归集目录 · 跳过", "off": "范围外 · 默认不选",
-            "invalid": "格式异常 · 跳过"}.get(state, state)
+            "subdir": "范围外 · 子目录底稿", "invalid": "格式异常 · 跳过"}.get(state, state)
 
 
 def rf_skip_row(fname, status, path, ext):
@@ -491,6 +491,15 @@ def rf_skip_row(fname, status, path, ext):
                 refs="—", status=status, state="invalid" if ext in OFFICE_EXT else "off",
                 target="—", check=False, path=path, hash="", origin="", raw="",
                 rels_part=None, part="", rid=None, kind="skip", found="")
+
+
+def rf_is_root_doc(path, folder):
+    """底稿文件是否直接位于所选文件夹顶层（子目录与附件夹均不属于）。"""
+    try:
+        return os.path.normcase(os.path.abspath(os.path.dirname(path))) == \
+               os.path.normcase(os.path.abspath(folder))
+    except (OSError, ValueError):
+        return False
 
 
 def rf_scan_folder(folder, scan_sub=True):
@@ -508,6 +517,7 @@ def rf_scan_folder(folder, scan_sub=True):
     for path in sorted(files):
         fname = os.path.basename(path)
         ext = os.path.splitext(fname)[1].lower()
+        root_doc = rf_is_root_doc(path, folder)
         if ext in OLD_EXT:
             rows = [rf_skip_row(fname, "老格式 · 跳过", path, ext)]
         elif not zipfile.is_zipfile(path):
@@ -517,6 +527,15 @@ def rf_scan_folder(folder, scan_sub=True):
                 rows = rf_scan_one(path, folder, idx)
             except Exception:
                 rows = [rf_skip_row(fname, "解析异常 · 跳过", path, ext)]
+        if not root_doc:
+            for r in rows:
+                r["state"] = "subdir"
+                r["status"] = rf_status_text("subdir")
+                r["check"] = False
+                r["picked"] = False
+                r["target"] = "—"
+                r["final"] = "—"
+                r["refs"] = "—"
         result.append({"file": fname, "rows": rows, "path": path})
     rf_count_refs(result)
     return result
@@ -997,7 +1016,7 @@ LEDGER_FILE = "Re-Filing_源文件记录.json"
 
 
 def rf_ledger_path(folder):
-    return os.path.join(folder, LEDGER_FILE)
+    return os.path.join(folder, ARCHIVE_DIR, LEDGER_FILE)
 
 
 def rf_ledger_load(folder):
@@ -1017,6 +1036,7 @@ def rf_ledger_save(folder, ledger):
     if not ledger.get("created"):
         ledger["created"] = ledger["updated"]
     path = rf_ledger_path(folder)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(ledger, f, ensure_ascii=False, indent=2)
@@ -1782,7 +1802,7 @@ class RefilingApp:
         bar = tk.Frame(self.body, bg=self.BG)
         bar.grid(row=0, column=0, sticky="ew")
 
-        self._make_check(bar, "包含子文件夹", self.subdir_var).pack(
+        self._make_check(bar, "显示子目录底稿（范围外）", self.subdir_var).pack(
             side="left", padx=(10, 10), pady=4)
         self.mode_var = tk.StringVar(value="copy")
         self._make_radio(bar, "复制", self.mode_var, "copy",
@@ -1943,7 +1963,7 @@ class RefilingApp:
                           ("broken", self.DANGER_FG), ("renamed", self.INFO_FG),
                           ("lan", self.WARN_FG), ("folder", self.INFO_FG),
                           ("archived", "#8A8A8A"), ("invalid", "#8A8A8A"),
-                          ("off", "#8A8A8A")):
+                          ("off", "#8A8A8A"), ("subdir", "#8A8A8A")):
             self.summary_tree.tag_configure(state, foreground=fg)
         syscroll = _ZScrollbar(tbl, command=self.summary_tree.yview,
                                trough=self.SURFACE, thumb=self.BORDER)
@@ -2021,6 +2041,8 @@ class RefilingApp:
             return base + " · 名称统一为「%s」" % final if row.get("picked") else base
         if state == "off":
             return "范围外 · 跳过"
+        if state == "subdir":
+            return "范围外 · 子目录底稿，不归集"
         if state == "folder":
             return "文件夹 · 不改名称"
         if state == "normal":
@@ -2057,6 +2079,8 @@ class RefilingApp:
             return "同内容合并"
         if state == "off":
             return "跳过"
+        if state == "subdir":
+            return "子目录"
         if "局域网" in row["status"]:
             return "局域网"
         return "同名异内容"
@@ -2702,6 +2726,7 @@ class RefilingApp:
         tree.tag_configure("normal", foreground=self.TXT_DIM)
         tree.tag_configure("invalid", foreground="#8A8A8A")
         tree.tag_configure("archived", foreground="#8A8A8A")
+        tree.tag_configure("subdir", foreground="#8A8A8A")
         tree.tag_configure("lan", foreground=self.WARN_FG)
 
         yscroll = _ZScrollbar(table_frame, command=tree.yview,

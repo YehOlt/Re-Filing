@@ -23,7 +23,7 @@ try:
 except ImportError:
     Image = ImageDraw = ImageTk = None
 
-VERSION = "0.0.2"
+VERSION = "0.0.3"
 APP_NAME = "Re-Filing"
 
 
@@ -2752,6 +2752,14 @@ class RefilingApp:
 
     def _populate_rows(self):
         tree = self.tree
+        for iid in tree.get_children():
+            tree.delete(iid)
+        for cv in getattr(self, "_pick_boxes", {}).values():
+            try:
+                cv.destroy()
+            except tk.TclError:
+                pass
+        self._pick_boxes = {}
         self._row_state = {}
         for fi, (fname, rows) in enumerate(self.scan_files):
             parent = tree.insert("", "end", text="", open=True,
@@ -2767,7 +2775,7 @@ class RefilingApp:
                                   values=(row["src"], _pick_cell(row["display"]),
                                           _pick_cell(row["attach"]), _pick_cell(row["custom"], False),
                                           row["final"],
-                                          row["refs"], row["status"], row["target"]),
+                                          row["refs"], row["status"], self._display_target(row)),
                                   tags=(row["state"],))
                 self._row_state[iid] = {"kind": "row", "row": row, "checked": bool(row["check"]),
                                         "disabled": disabled, "parent": parent,
@@ -2873,7 +2881,13 @@ class RefilingApp:
             return "—"
         keep = row.get("keep")
         if keep == "自定义":
-            return row["custom"].strip() or "—"
+            custom = row["custom"].strip()
+            if not custom:
+                return "—"
+            ext = os.path.splitext(row["attach"])[1]
+            if not os.path.splitext(custom)[1] and ext:
+                return custom + ext
+            return custom
         if keep == "显示名称":
             disp = row["display"].strip()
             ext = os.path.splitext(row["attach"])[1]
@@ -2884,6 +2898,13 @@ class RefilingApp:
             return row["attach"]
         return "—"
 
+    def _display_target(self, row):
+        """归档文件名列：已定名时显示统一后的落盘名，否则保留扫描预览。"""
+        final = row.get("final", "—")
+        if final and final != "—" and row.get("state") in COLLECTIBLE:
+            return "附件\\" + final
+        return row.get("target", "—")
+
     def _refresh_row(self, iid):
         st = self._row_state[iid]
         row = st["row"]
@@ -2891,7 +2912,7 @@ class RefilingApp:
         self.tree.item(iid, values=(row["src"], _pick_cell(row["display"]),
                                     _pick_cell(row["attach"]), _pick_cell(row["custom"], False),
                                     row["final"], row["refs"],
-                                    row["status"], row["target"]),
+                                    row["status"], self._display_target(row)),
                        tags=(row["state"],))
         self._update_pick_boxes(iid)
         self.update_checked()

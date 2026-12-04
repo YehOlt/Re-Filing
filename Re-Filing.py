@@ -19,7 +19,7 @@ import subprocess
 import threading
 import traceback
 import webbrowser
-from urllib.parse import urlparse, unquote, quote
+from urllib.parse import urlparse, unquote
 import urllib.request
 import os
 import sys
@@ -51,7 +51,7 @@ except ImportError:
     shell = shellcon = None
     COM_AVAILABLE = False
 
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 APP_NAME = "Re-Filing"
 _RF_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
@@ -386,7 +386,7 @@ def _src_cell(text):
 
 # ---------- 扫描引擎：索引 / 查找 / 扫描 ----------
 import os, re, html, zipfile, hashlib, shutil, tempfile, time, threading
-from urllib.parse import urlparse, unquote, quote
+from urllib.parse import urlparse, unquote
 from xml.sax.saxutils import escape as xml_escape
 
 OFFICE_EXT = {".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm"}
@@ -1648,10 +1648,18 @@ def rf_scan_one(path, root_folder, index=None):
 
 
 def rf_make_target(raw, dst, doc_dir):
-    if str(raw).lower().startswith("file:"):
-        return "file:///" + quote(os.path.abspath(dst).replace("\\", "/").lstrip("/"))
-    rel = os.path.relpath(dst, doc_dir).replace("\\", "/")
-    return rel
+    """本地 Target 一律相对化（包括原 file URI），OOXML 用 / 分隔。"""
+    try:
+        return os.path.relpath(dst, doc_dir).replace("\\", "/")
+    except ValueError:
+        # 跨盘无法用相对路径表达，退回绝对地址；按 Excel 的 file URI 方言书写：
+        # 只把空格编码为 %20，盘符、中文、反斜杠原样；UNC 写成 file://主机/共享/...
+        p = os.path.abspath(dst)
+        m = re.match(r"^\\\\([^\\]+)(\\.*)?$", p)
+        if m:
+            tail = (m.group(2) or "").replace("\\", "/").replace(" ", "%20")
+            return "file://" + m.group(1) + tail
+        return "file:///" + p.replace("\\", "/").replace(" ", "%20")
 
 
 def rf_new_paths(rows, attach_dir):

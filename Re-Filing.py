@@ -23,7 +23,7 @@ try:
 except ImportError:
     Image = ImageDraw = ImageTk = None
 
-VERSION = "0.0.7"
+VERSION = "0.0.8"
 APP_NAME = "Re-Filing"
 
 
@@ -625,6 +625,7 @@ def rf_scan_one(path, root_folder, index=None):
                 check = state in COLLECTIBLE and (state != "lan" or bool(found))
                 rows.append(dict(
                     src=rf_location_label(path, part, link.get("ref"), seq),
+                    ref_key="%s#%d" % (os.path.basename(path), seq - 1),
                     display=link.get("disp") or attach, attach=attach, keep="—", custom="", final="—",
                     refs="1", status=status or rf_status_text(state), state=state,
                     target="附件\\" + attach if check else "—",
@@ -949,25 +950,51 @@ def rf_verify(doc_rows, plan_by_file, attach_dir):
 
 
 def rf_repair_link(doc_path, row, new_path, root=None):
-    """把一条链接真实重指到 new_path，并记录新源文件信息。"""
+    """重指源文件：复制进附件夹，底稿链接改成指向附件副本；历史仍记外部源文件。"""
     if not zipfile.is_zipfile(doc_path):
         raise ValueError("底稿不是有效的 Office 文件")
     new_path = os.path.abspath(new_path)
     if not os.path.exists(new_path):
         raise FileNotFoundError(new_path)
-    history = os.path.join(os.path.dirname(doc_path), ARCHIVE_DIR, "_history")
+    doc_dir = os.path.dirname(doc_path)
+    attach = os.path.join(doc_dir, ARCHIVE_DIR)
+    os.makedirs(attach, exist_ok=True)
+    history = os.path.join(attach, "_history")
     digest = rf_sha256(new_path) if os.path.isfile(new_path) else ""
-    rf_history_append(history, "重指", row.get("src", "—"), new_path, digest, root)
+    rf_history_append(history, "重指",
+                      row.get("ref_key") or row.get("src", "—"), new_path, digest, root)
+
+    is_dir = os.path.isdir(new_path)
+    base = os.path.basename(new_path.rstrip("\\/")) or "未命名"
+    wanted = row.get("custom") or base
+    stem, ext = os.path.splitext(wanted)
+    if not ext and not is_dir:
+        ext = os.path.splitext(base)[1]
+        wanted = stem + ext
+    arch, k = wanted, 1
+    while True:
+        dst = os.path.join(attach, arch)
+        if not os.path.exists(dst):
+            break
+        if not is_dir and os.path.isfile(dst) and rf_sha256(dst) == digest:
+            break
+        stem, ext = os.path.splitext(wanted)
+        arch = ("%s_%d" % (stem, k)) if is_dir else ("%s_%d%s" % (stem, k, ext))
+        k += 1
+    if not os.path.exists(dst):
+        if is_dir:
+            shutil.copytree(new_path, dst)
+        else:
+            shutil.copy2(new_path, dst)
+
     kind = row.get("kind")
     raw = row.get("raw")
     rels_part = row.get("rels_part")
     rid = row.get("rid")
     part = row.get("part")
-    uri = str(raw).lower().startswith("file:")
-    if uri:
-        newt = "file:///" + quote(new_path.replace("\\", "/").lstrip("/"))
-    else:
-        newt = new_path
+    newt = rf_make_target(raw, dst, doc_dir)
+    if kind in ("formula", "field") and not newt.lower().startswith("file:"):
+        newt = newt.replace("/", "\\")
     with zipfile.ZipFile(doc_path, "r") as z:
         data = {n: z.read(n) for n in z.namelist()}
     out = {}
@@ -995,7 +1022,7 @@ def rf_repair_link(doc_path, row, new_path, root=None):
         for n, b in out.items():
             z.writestr(n, b)
     os.replace(tmp, doc_path)
-    return history
+    return {"history": history, "arch": arch, "dst": dst, "digest": digest}
 
 
 def rf_collect(folder, scan_result, picked_rows, rename_scope=False):
@@ -1098,16 +1125,26 @@ def rf_ledger_find_by_arch(folder, attach, fname=None, ledger=None):
     return (alive or hits)[-1]
 
 
-def rf_ledger_repoint(folder, old_attach, fname, new_path):
-    """断链重指后同步台账：把对应条目的源路径与 hash 换成新文件。"""
+def rf_ledger_repoint(folder, old_attach, fname, new_path, arch=None):
+    """断链重指后同步台账：源路径与 hash 记外部源文件，arch 记附件副本名。
+    台账没有对应条目时按新源文件新建一条，保证后续编辑仍可检测。"""
     ledger = rf_ledger_load(folder)
     it = rf_ledger_find_by_arch(folder, old_attach, fname, ledger)
-    if it is None:
-        return False
     digest, size, mtime = rf_file_sig(new_path)
+    is_dir = os.path.isdir(new_path)
+    if it is None:
+        key = ("dir:" + os.path.normcase(os.path.abspath(new_path))) if is_dir else digest
+        it = next((x for x in ledger["items"] if x.get("key") == key), None)
+        if it is None:
+            it = {"key": key, "recorded": time.strftime("%Y-%m-%dT%H:%M:%S"), "refs": []}
+            ledger["items"].append(it)
+        ref = "%s#重指" % fname if fname else "重指"
+        if ref not in it.get("refs", []):
+            it.setdefault("refs", []).append(ref)
     it.update(path=new_path, hash=digest, size=size, mtime=mtime,
-              arch=os.path.basename(new_path),
-              synced=time.strftime("%Y-%m-%dT%H:%M:%S"), status="active")
+              arch=arch or os.path.basename(new_path),
+              synced=time.strftime("%Y-%m-%dT%H:%M:%S"), status="active",
+              kind="dir" if is_dir else "file")
     if digest:
         it["key"] = digest
     rf_ledger_save(folder, ledger)
@@ -1171,6 +1208,23 @@ def rf_ledger_check(folder, idx=None):
             if not found and path:
                 cands = idx["by_name"].get(os.path.basename(path).lower(), [])
                 found = cands[0] if cands else None
+            # 外部源文件常在扫描文件夹之外改名：按原目录同 hash 找回
+            if not found and path:
+                parent = os.path.dirname(path)
+                if parent and os.path.isdir(parent):
+                    for n in os.listdir(parent):
+                        cand = os.path.join(parent, n)
+                        if not os.path.isfile(cand):
+                            continue
+                        if os.path.normcase(os.path.abspath(cand)) == \
+                           os.path.normcase(os.path.abspath(path)):
+                            continue
+                        if rf_in_archive(cand, folder):
+                            continue
+                        digest = rf_hash_cached(cand, idx)
+                        if (key and digest == key) or (old_hash and digest == old_hash):
+                            found = cand
+                            break
         if not found:
             changes.append({"key": key, "kind": "missing", "path": path,
                             "arch": it.get("arch", "")})
@@ -1219,10 +1273,15 @@ def rf_ledger_sync(folder, idx=None):
             if ch.get("new_hash"):
                 it.update(hash=ch["new_hash"], size=ch["size"], mtime=ch["mtime"])
             it.update(synced=now, status="active")
-            applied.append("改名：%s → %s" % (before, os.path.basename(ch["path"])))
+            ref = it.get("refs", ["—"])[0] if it.get("refs") else "—"
+            rf_history_append(os.path.join(attach, "_history"), "改名", ref,
+                              ch["path"], it.get("hash", ""), folder)
+            applied.append("改名：%s → %s（历史外部信息已同步）" %
+                           (before, os.path.basename(ch["path"])))
         else:
             it["status"] = "missing"
-            applied.append("丢失：%s（附件副本保留）" % it.get("path", ""))
+            applied.append("外部源文件不存在：%s（附件副本保留，链接不受影响）" %
+                           it.get("path", ""))
     rf_ledger_save(folder, ledger)
     return ledger, changes, applied
 
@@ -2097,7 +2156,7 @@ class RefilingApp:
         landed = target.replace("/", "\\").split("\\")[-1] if target not in ("", "—") else ""
         landed = landed or row["attach"]
         if row.get("repaired"):
-            return "已重指 → " + landed
+            return "已修复并归集 → " + landed
         if state == "invalid":
             return row.get("status", "格式异常 · 跳过")
         if state == "archived":
@@ -2419,31 +2478,28 @@ class RefilingApp:
         if not doc_path:
             messagebox.showerror(APP_NAME, "找不到对应底稿文件，无法修复。", parent=win)
             return
+        scan_root = getattr(self, "_scan_folder", "")
         try:
-            history = rf_repair_link(doc_path, row, path, getattr(self, "_scan_folder", ""))
+            info = rf_repair_link(doc_path, row, path, scan_root)
         except Exception as exc:
             self.log("修复失败：" + str(exc))
             messagebox.showerror(APP_NAME, "修复失败：\n" + str(exc), parent=win)
             return
-        name = os.path.basename(path)
-        try:
-            digest = rf_sha256(path) if os.path.isfile(path) else ""
-        except OSError:
-            digest = ""
+        name = info["arch"]
         old_attach = row.get("attach", "")
-        row.update(attach=name, final="—", target="附件\\" + name,
+        row.update(attach=name, final=name, target="附件\\" + name,
                    keep="—", picked=False, custom="", refs="1", repaired=True,
-                   status="已重指 · 可归集", state="ok", check=True,
-                   origin=path, found=name, hash=digest)
-        scan_root = getattr(self, "_scan_folder", "")
+                   status="已修复 · 已归集到附件", state="archived", check=False,
+                   origin=path, found=name, hash=info["digest"])
         if scan_root:
             try:
-                rf_ledger_repoint(scan_root, old_attach, fname, path)
+                rf_ledger_repoint(scan_root, old_attach, fname, path, arch=name)
             except Exception as exc:
                 self.log("[断链修复] 台账同步失败：" + str(exc))
         self._refresh_after_repair(row)
         win.destroy()
-        self.log("[断链修复] %s → %s（备份：%s）" % (row["display"], name, history))
+        self.log("[断链修复] %s → 附件\\%s（源：%s，备份：%s）" %
+                 (row["display"], name, path, info["history"]))
     def _refresh_after_repair(self, row):
         tree = getattr(self, "summary_tree", None)
         if tree is not None:
@@ -2459,8 +2515,8 @@ class RefilingApp:
         if ptree is not None:
             for iid, st in self._row_state.items():
                 if st["kind"] == "row" and st["row"] is row:
-                    st["disabled"] = False
-                    st["checked"] = True
+                    st["disabled"] = not row.get("check", False)
+                    st["checked"] = bool(row.get("check", False))
                     ptree.item(iid,
                                values=(row["src"], _pick_cell(row["display"]),
                                        _pick_cell(row["attach"]), _pick_cell(row["custom"], False),
@@ -2660,9 +2716,9 @@ class RefilingApp:
 
     def _report_ledger_changes(self, folder, when):
         try:
-            ledger, changes = rf_ledger_check(folder)
+            _ledger, changes, applied = rf_ledger_sync(folder)
         except Exception as exc:
-            self.log("源文件记录检测失败：" + str(exc))
+            self.log("源文件记录同步失败：" + str(exc))
             return
         self._ledger_changes = changes
         counts = {}
@@ -2672,11 +2728,14 @@ class RefilingApp:
             self.log("源文件记录：%s未发现源文件变更。" % (when + "时"))
             return
         parts = []
-        for kind, label in (("replaced", "内容被替换"), ("renamed", "已改名"), ("missing", "找不到源文件")):
+        for kind, label in (("replaced", "内容被替换"), ("renamed", "已改名"),
+                            ("missing", "外部源文件已删除 · 附件副本保留")):
             if counts.get(kind):
                 parts.append("%s %d 项" % (label, counts[kind]))
-        self.log("源文件记录：%s检测到 %s；归集时将按最新源文件同步归档副本。" %
+        self.log("源文件记录：%s检测到 %s，已同步附件副本与外部信息。" %
                  (when + "时", "，".join(parts)))
+        for line in applied:
+            self.log("源文件同步：" + line)
     def on_rollback(self):
         messagebox.showinfo(APP_NAME,
                             "本版暂不实装回溯；归集前备份保留在：\n\n" +
@@ -3331,19 +3390,27 @@ class RefilingApp:
         if not doc_path:
             messagebox.showerror(APP_NAME, "找不到对应底稿文件。", parent=self.preview_window)
             return
+        scan_root = getattr(self, "_scan_folder", "")
         try:
-            history = rf_repair_link(doc_path, row, path, getattr(self, "_scan_folder", ""))
+            info = rf_repair_link(doc_path, row, path, scan_root)
         except Exception as exc:
             self.log("改选失败：" + str(exc))
             messagebox.showerror(APP_NAME, "改选失败：\n" + str(exc), parent=self.preview_window)
             return
-        name = os.path.basename(path)
-        row.update(attach=name, final="—", target="附件\\" + name,
+        name = info["arch"]
+        old_attach = row.get("attach", "")
+        row.update(attach=name, final=name, target="附件\\" + name,
                    keep="—", picked=False, custom="", refs="1", repaired=True,
-                   status="已选择源文件 · 可归集", state="ok", check=True,
-                   origin=path, found=name, local=path)
+                   status="已修复 · 已归集到附件", state="archived", check=False,
+                   origin=path, found=name, local=path, hash=info["digest"])
+        if scan_root:
+            try:
+                rf_ledger_repoint(scan_root, old_attach, fname, path, arch=name)
+            except Exception as exc:
+                self.log("[改选源文件] 台账同步失败：" + str(exc))
         self._refresh_after_repair(row)
-        self.log("[改选源文件] %s → %s（备份：%s）" % (row["attach"], name, history))
+        self.log("[改选源文件] → 附件\\%s（源：%s，备份：%s）" %
+                 (name, path, info["history"]))
     def _checked_rows(self):
         return [iid for iid, st in self._row_state.items()
                 if st["kind"] == "row" and st["checked"] and not st["disabled"]

@@ -49,8 +49,9 @@ except ImportError:
     shell = shellcon = None
     COM_AVAILABLE = False
 
-VERSION = "0.3.5"
+VERSION = "0.3.6"
 APP_NAME = "Re-Filing"
+_RF_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
 # 扫描进度：单例操作，用模块级快照跨后台线程与 UI 轮询传递。
 # 取消只在扫描期间挂 Event；其他调用 hash/遍历的代码不受影响。
@@ -302,7 +303,7 @@ def rf_office_pids(name):
         out = subprocess.run(
             ["tasklist", "/FI", "IMAGENAME eq " + name, "/FO", "CSV", "/NH"],
             capture_output=True, encoding="gbk", errors="ignore",
-            timeout=5).stdout or ""
+            creationflags=_RF_NO_WINDOW, timeout=5).stdout or ""
     except Exception:
         return set()
     pids = set()
@@ -318,7 +319,7 @@ def rf_kill_pids(pids):
     for pid in pids:
         try:
             subprocess.run(["taskkill", "/PID", str(pid), "/F", "/T"],
-                           capture_output=True, timeout=5)
+                           capture_output=True, creationflags=_RF_NO_WINDOW, timeout=5)
         except Exception:
             pass
 
@@ -445,6 +446,9 @@ def rf_legacy_hyperlinks(path, prog_id):
             leftover = rf_office_pids(rf_office_exe_name(prog_id)) - before_pids
             if leftover:
                 rf_kill_pids(leftover)
+                # 强杀后句柄可能延迟释放，留一小段缓冲再交还控制权，
+                # 避免紧接着改写同一目录底稿时被 Windows 拒绝替换。
+                time.sleep(0.3)
         except Exception:
             pass
 
@@ -1061,6 +1065,48 @@ def rf_show_error(parent, action, exc, context=""):
         lines += ["", context]
     lines += ["", "技术信息：%s: %s" % (type(exc).__name__, str(exc))]
     messagebox.showerror(APP_NAME, '\n'.join(lines), parent=parent)
+
+
+def rf_replace_with_retry(src, dst, attempts=3, delay=0.15):
+    """替换文件；句柄短暂占用时重试，避免把瞬时占用误报成写入失败。"""
+    last = None
+    for i in range(max(1, attempts)):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            code = getattr(exc, "winerror", None)
+            if i == attempts - 1 or code not in (None, 5, 32, 33):
+                raise
+            last = exc
+            time.sleep(delay)
+    if last is not None:
+        raise last
+
+
+def rf_repair_busy_guard(fn):
+    """同一底稿的修复/重指不并发；重复触发只提示，不重复写文件。"""
+    def wrapper(self, fname, row, path, win, *args, **kwargs):
+        try:
+            doc_path = self._doc_path_for(fname)
+        except Exception:
+            doc_path = None
+        key = os.path.normcase(os.path.abspath(doc_path)) if doc_path else None
+        busy = getattr(self, "_repair_busy", None)
+        if busy is None:
+            busy = self._repair_busy = set()
+        if key and key in busy:
+            messagebox.showinfo(APP_NAME, "正在处理同一份底稿，请稍候再试。", parent=win)
+            return None
+        if key:
+            busy.add(key)
+        try:
+            return fn(self, fname, row, path, win, *args, **kwargs)
+        finally:
+            if key:
+                busy.discard(key)
+    return wrapper
+
 
 def rf_status_text(state):
     return {"ok": "可归集 · 勾选后复制", "renamed": "断链 · 已改名，待重指",
@@ -1918,7 +1964,7 @@ def rf_launch_verified_exe(path, updated_from=""):
         args = [path]
         if updated_from:
             args.append("--updated-from=" + str(updated_from))
-        subprocess.Popen(args, close_fds=True)
+        subprocess.Popen(args, close_fds=True, creationflags=_RF_NO_WINDOW)
         return True, ""
     except Exception as exc:
         return False, str(exc)
@@ -2089,7 +2135,7 @@ def rf_rewrite_docs(doc_rows, plan_by_file, attach_dir, update_display=True):
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
             for n, b in out.items():
                 z.writestr(n, b)
-        os.replace(tmp, path)
+        rf_replace_with_retry(tmp, path)
         log.append({"file": fname, "changed": len(changes) + sum(len(v) for v in formula_by_part.values())})
     return log
 
@@ -2298,7 +2344,7 @@ def rf_repair_link(doc_path, row, new_path, root=None, siblings=None,
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
         for n, b in out.items():
             z.writestr(n, b)
-    os.replace(tmp, doc_path)
+    rf_replace_with_retry(tmp, doc_path)
     return {"history": "—" if internal else history, "arch": arch, "dst": dst,
             "digest": digest, "fixed": len(target_rows)}
 
@@ -2429,7 +2475,7 @@ def rf_ledger_save(folder, ledger):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(ledger, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    rf_replace_with_retry(tmp, path)
     return path
 
 
@@ -3256,6 +3302,7 @@ class RefilingApp:
         self.log_visible = True
         self.preview_window = None
         self._repair_win = None
+        self._repair_busy = set()
         self._same_source_policy = None
         self._pending_broken_filter = False
         self.tree = None
@@ -4648,6 +4695,7 @@ class RefilingApp:
                 break
         return info, len(same_rows), fixed, old_name
 
+    @rf_repair_busy_guard
     def _apply_repair(self, fname, row, path, win):
         path = (path or "").strip()
         if not path or not os.path.exists(path):
@@ -4657,6 +4705,9 @@ class RefilingApp:
         if not doc_path:
             messagebox.showerror(APP_NAME, "找不到对应底稿文件，无法修复。", parent=win)
             return
+        tmp_path = doc_path + ".rf_tmp"
+        if os.path.exists(tmp_path):
+            self.log("[断链修复] 已接管上次未完成的临时文件：" + os.path.basename(tmp_path))
         if not self.ensure_docs_closed([doc_path], "修复"):
             return
         scan_root = getattr(self, "_scan_folder", "")
@@ -4714,6 +4765,7 @@ class RefilingApp:
         self.log("[断链修复] %s\n新源文件：附件\\%s\n已同步 %d/%d 处同源链接\n源文件：%s\n留痕：%s" %
                  (shown_name, info["arch"], fixed, total, path, info["history"]))
 
+    @rf_repair_busy_guard
     def _apply_force_repoint(self, fname, row, path, win):
         path = (path or "").strip()
         if not path or not os.path.exists(path):
@@ -4727,6 +4779,9 @@ class RefilingApp:
         if not doc_path:
             messagebox.showerror(APP_NAME, "找不到对应底稿文件，无法重指。", parent=win)
             return
+        tmp_path = doc_path + ".rf_tmp"
+        if os.path.exists(tmp_path):
+            self.log("[强制重指] 已接管上次未完成的临时文件：" + os.path.basename(tmp_path))
         if not self.ensure_docs_closed([doc_path], "强制重指"):
             return
 
@@ -4975,10 +5030,10 @@ class RefilingApp:
             c = candidates[0]
             yes = messagebox.askyesno(
                 APP_NAME,
-                "在底稿链接中发现疑似工作文件夹：\n\n" + c +
-                "\n\n是否设为补充搜索位置？\n"
-                "（用于 hash 比对的补充搜索路径，找回被移动、或改名但内容未变的源文件；范围越宽耗时越长。\n"
-                "选「否」可在主界面「补充位置」处手工指定，不影响运行。）",
+                "从底稿链接中推测出一个疑似工作文件夹：\n\n" + c +
+                "\n\n这只是推测路径，可能不是真正的附件目录。是否设为补充搜索位置？\n"
+                "（用于 hash 比对找回被移动或改名但内容未变的源文件；范围越宽耗时越长。\n"
+                "若不是实际文件夹，选「否」后在主界面「补充位置」手工指定真正的文件夹。）",
                 parent=self.root)
             chosen = c if yes else None
         else:
@@ -5003,8 +5058,9 @@ class RefilingApp:
             c = candidates[0]
             if messagebox.askyesno(
                     APP_NAME,
-                    "在台账源文件路径中发现疑似工作文件夹：\n\n" + c +
-                    "\n\n是否把它设为补充搜索位置？\n（选「否」可手工指定其他文件夹）",
+                    "从台账源文件路径中推测出一个疑似工作文件夹：\n\n" + c +
+                    "\n\n这只是推测路径，可能不是真正的附件目录。是否设为补充搜索位置？\n"
+                    "（若不对或不全，选「否」后手工指定实际存放附件的文件夹。）",
                     parent=self.root):
                 chosen = c
         elif len(candidates) > 1:
@@ -5029,12 +5085,14 @@ class RefilingApp:
         box = tk.Frame(dlg, bg=self.SURFACE, highlightbackground="#D5D5D5",
                        highlightthickness=1)
         box.pack(fill="both", expand=True, padx=12, pady=12)
-        tk.Label(box, text="从台账或底稿链接中发现多个疑似工作文件夹，请勾选一个：",
+        tk.Label(box, text="从台账或底稿链接中推测出以下疑似工作文件夹：",
                  bg=self.SURFACE, fg=self.TXT, font=(self.FONT, 10, "bold"),
                  anchor="w").pack(fill="x", padx=12, pady=(10, 4))
-        tk.Label(box, text="用于 hash 比对的补充搜索路径；范围越宽耗时越长，都不合适可选「手工指定」。",
+        tk.Label(box, text="这些路径只是程序推测，可能不是真正的附件目录。请核对后选择；\n"
+                           "若不对或不全，点「手工指定」添加实际存放附件的文件夹。\n"
+                           "用于 hash 比对找回被移动或改名的源文件；范围越宽耗时越长。",
                  bg=self.SURFACE, fg=self.TXT_DIM, font=self._note_font(),
-                 anchor="w").pack(fill="x", padx=12)
+                 anchor="w", justify="left").pack(fill="x", padx=12)
         var = tk.StringVar(value=candidates[0])
         for c in candidates:
             tk.Radiobutton(box, text=c, variable=var, value=c, bg=self.SURFACE,

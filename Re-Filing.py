@@ -23,7 +23,7 @@ try:
 except ImportError:
     Image = ImageDraw = ImageTk = None
 
-VERSION = "0.0.5"
+VERSION = "0.0.6"
 APP_NAME = "Re-Filing"
 
 
@@ -702,15 +702,50 @@ def rf_new_paths(rows, attach_dir, rename_scope=False):
     return plan
 
 
-def rf_backup_files(doc_paths, history_dir, manifest):
+HISTORY_FILE = "源文件记录.jsonl"
+
+
+def rf_history_append(history_dir, action, index, src, digest="", root=None):
+    """维护 _history 的单一记录文件：每个被索引位置只保留最新一条源文件信息。
+    源文件改名或内容变化后覆盖该位置的旧记录，旧信息不保留。"""
+    os.makedirs(history_dir, exist_ok=True)
+    path = os.path.join(history_dir, HISTORY_FILE)
+    record = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+              "action": action, "index": index,
+              "name": os.path.basename(src), "hash": digest, "path": src}
+    records = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("index") != index:
+                    records.append(rec)
+    except OSError:
+        pass
+    records.append(record)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    os.replace(tmp, path)
+    return record
+
+
+def rf_backup_files(doc_paths, history_dir, manifest, root=None):
     if not manifest:
         return
-    os.makedirs(history_dir, exist_ok=True)
-    for p in sorted(set(doc_paths)):
-        if os.path.isfile(p):
-            shutil.copy2(p, os.path.join(history_dir, os.path.basename(p) + ".orig"))
-    with open(os.path.join(history_dir, "改写清单.json"), "w", encoding="utf-8") as f:
-        json.dump(manifest, f, ensure_ascii=False, indent=2)
+    for m in manifest:
+        src = m.get("src", "")
+        digest = rf_sha256(src) if os.path.isfile(src) else ""
+        rf_history_append(history_dir, "归集",
+                          "%s#%s" % (m.get("file", ""), m.get("idx", "")),
+                          src, digest, root)
 
 
 def rf_copy_files(plan):
@@ -913,17 +948,16 @@ def rf_verify(doc_rows, plan_by_file, attach_dir):
     return problems
 
 
-def rf_repair_link(doc_path, row, new_path):
-    """把一条链接真实重指到 new_path，并先备份底稿。"""
+def rf_repair_link(doc_path, row, new_path, root=None):
+    """把一条链接真实重指到 new_path，并记录新源文件信息。"""
     if not zipfile.is_zipfile(doc_path):
         raise ValueError("底稿不是有效的 Office 文件")
     new_path = os.path.abspath(new_path)
     if not os.path.exists(new_path):
         raise FileNotFoundError(new_path)
-    history = os.path.join(os.path.dirname(doc_path), ARCHIVE_DIR, "_history",
-                           "修复_" + time.strftime("%Y%m%d_%H%M%S"))
-    os.makedirs(history, exist_ok=True)
-    shutil.copy2(doc_path, os.path.join(history, os.path.basename(doc_path) + ".orig"))
+    history = os.path.join(os.path.dirname(doc_path), ARCHIVE_DIR, "_history")
+    digest = rf_sha256(new_path) if os.path.isfile(new_path) else ""
+    rf_history_append(history, "重指", row.get("src", "—"), new_path, digest, root)
     kind = row.get("kind")
     raw = row.get("raw")
     rels_part = row.get("rels_part")
@@ -967,7 +1001,7 @@ def rf_repair_link(doc_path, row, new_path):
 def rf_collect(folder, scan_result, picked_rows, rename_scope=False):
     attach = os.path.join(folder, ARCHIVE_DIR)
     os.makedirs(attach, exist_ok=True)
-    history = os.path.join(attach, "_history", time.strftime("%Y%m%d_%H%M%S"))
+    history = os.path.join(attach, "_history")
 
     doc_rows = {}
     for f in scan_result:
@@ -993,7 +1027,7 @@ def rf_collect(folder, scan_result, picked_rows, rename_scope=False):
             if item:
                 manifest.append({"file": fname, "idx": idx, "src": item[0], "arch": item[2]})
 
-    rf_backup_files([d["path"] for d in doc_rows.values()], history, manifest)
+    rf_backup_files([d["path"] for d in doc_rows.values()], history, manifest, folder)
     copied = 0
     for fname in doc_rows:
         copied += len(rf_copy_files(plan_by_file[fname]))
@@ -1042,6 +1076,42 @@ def rf_ledger_save(folder, ledger):
         json.dump(ledger, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
     return path
+
+
+def rf_ledger_find_by_arch(folder, attach, fname=None, ledger=None):
+    """按归档名（必要时再按引用底稿）从台账找回原始源路径与 hash。"""
+    ledger = ledger if ledger is not None else rf_ledger_load(folder)
+    hits = []
+    for it in ledger.get("items", []):
+        if os.path.normcase(os.path.basename(it.get("arch", ""))) == \
+           os.path.normcase(os.path.basename(attach or "")):
+            hits.append(it)
+    if len(hits) > 1 and fname:
+        narrowed = [it for it in hits
+                    if any(str(ref).split("#")[0] == fname for ref in it.get("refs", []))]
+        if narrowed:
+            hits = narrowed
+    if not hits:
+        return None
+    # 优先取路径仍存在的；否则取最近同步的一条
+    alive = [it for it in hits if os.path.isfile(it.get("path", ""))]
+    return (alive or hits)[-1]
+
+
+def rf_ledger_repoint(folder, old_attach, fname, new_path):
+    """断链重指后同步台账：把对应条目的源路径与 hash 换成新文件。"""
+    ledger = rf_ledger_load(folder)
+    it = rf_ledger_find_by_arch(folder, old_attach, fname, ledger)
+    if it is None:
+        return False
+    digest, size, mtime = rf_file_sig(new_path)
+    it.update(path=new_path, hash=digest, size=size, mtime=mtime,
+              arch=os.path.basename(new_path),
+              synced=time.strftime("%Y-%m-%dT%H:%M:%S"), status="active")
+    if digest:
+        it["key"] = digest
+    rf_ledger_save(folder, ledger)
+    return True
 
 
 def rf_file_sig(path, idx=None):
@@ -1135,11 +1205,11 @@ def rf_ledger_sync(folder, idx=None):
             arch = it.get("arch", "")
             dst = os.path.join(attach, arch)
             if arch and os.path.isfile(ch["path"]) and os.path.isfile(dst):
-                backup = os.path.join(attach, "_history", time.strftime("%Y%m%d_%H%M%S"))
-                os.makedirs(backup, exist_ok=True)
-                shutil.copy2(dst, os.path.join(backup, arch + ".prev"))
+                rf_history_append(os.path.join(attach, "_history"), "替换",
+                                  it.get("refs", ["—"])[0] if it.get("refs") else "—",
+                                  ch["path"], ch.get("new_hash", ""), folder)
                 shutil.copy2(ch["path"], dst)
-                applied.append("替换：%s → 附件/%s（旧副本已备份）" %
+                applied.append("替换：%s → 附件/%s（旧源文件已记录）" %
                                (os.path.basename(ch["path"]), arch))
             it.update(path=ch["path"], hash=ch["new_hash"], size=ch["size"],
                       mtime=ch["mtime"], synced=now, status="active")
@@ -2153,14 +2223,30 @@ class RefilingApp:
         tk.Label(head, text="%s · %s" % (fname, row["src"]), bg=self.BG,
                  fg=self.TXT_DIM, font=self._note_font()).pack(anchor="w", pady=(2, 0))
 
+        # 归集后底稿链接改指向附件，row 里的 origin 已丢失原始源路径；
+        # 从台账按归档名找回原始源文件与 hash，避免源文件夹被误显示为附件夹。
+        scan_root = getattr(self, "_scan_folder", "")
+        ledger_item = None
+        if scan_root:
+            try:
+                ledger_item = rf_ledger_find_by_arch(scan_root, row.get("attach"), fname)
+            except Exception:
+                ledger_item = None
+        if ledger_item:
+            row["ledger_hash"] = ledger_item.get("hash", "")
+            row["ledger_path"] = ledger_item.get("path", "")
+        origin_path = row.get("ledger_path") or row.get("origin") or ""
+        origin_name = os.path.basename(origin_path) if origin_path else row.get("orig_attach", row["attach"])
+        shown_hash = (row.get("ledger_hash") or row.get("hash") or "")
+
         info = tk.Frame(win, bg=self.SURFACE, highlightbackground="#D5D5D5",
                         highlightthickness=1)
         info.pack(fill="x", padx=16, pady=(0, 8))
-        hash_txt = (row["hash"][:16] + "…") if row.get("hash") else "未登记"
-        for k, v in (("源文件", row.get("orig_attach", row["attach"])),
+        hash_txt = (shown_hash[:16] + "…") if shown_hash else "未登记"
+        for k, v in (("源文件", origin_name),
                      ("链接显示文字", row["display"]),
                      ("登记 hash", hash_txt),
-                     ("源文件夹", os.path.dirname(row.get("origin") or "") or getattr(self, "_scan_folder", ""))):
+                     ("源文件夹", os.path.dirname(origin_path) or scan_root)):
             line = tk.Frame(info, bg=self.SURFACE)
             line.pack(fill="x", padx=10, pady=2)
             tk.Label(line, text=k, bg=self.SURFACE, fg=self.TXT_DIM, width=12,
@@ -2179,8 +2265,7 @@ class RefilingApp:
                             "找不到才降级为「文件名+大小」候选（标注未校验）",
                  bg=self.SURFACE, fg=self.TXT_DIM,
                  font=self._note_font(), anchor="w").pack(fill="x", padx=10)
-        scan_root = getattr(self, "_scan_folder", "")
-        for caption, default in (("源文件夹", os.path.dirname(row.get("origin") or "") or scan_root),
+        for caption, default in (("源文件夹", os.path.dirname(origin_path) or scan_root),
                                  ("附件文件夹", os.path.join(scan_root, ARCHIVE_DIR) if scan_root else "")):
             r = tk.Frame(sec1, bg=self.SURFACE)
             r.pack(fill="x", padx=10, pady=2)
@@ -2223,7 +2308,8 @@ class RefilingApp:
                  anchor="w").pack(fill="x", padx=10, pady=(6, 2))
         r3 = tk.Frame(sec2, bg=self.SURFACE)
         r3.pack(fill="x", padx=10, pady=(2, 8))
-        path_var = tk.StringVar(value=prefill or "")
+        path_var = tk.StringVar(value=(origin_path if origin_path and os.path.isfile(origin_path)
+                                       else prefill) or "")
         ttk.Entry(r3, textvariable=path_var, style="LC.TEntry").pack(
             side="left", fill="x", expand=True)
         self._outline_btn(r3, "浏览…", lambda: self._pick_file(path_var)).pack(
@@ -2262,7 +2348,10 @@ class RefilingApp:
             var.set(d)
 
     def _pick_file(self, var):
-        f = filedialog.askopenfilename(title="选择要重指的文件")
+        current = var.get().strip()
+        initial = os.path.dirname(current) if current and os.path.exists(current) else \
+                  getattr(self, "_scan_folder", "")
+        f = filedialog.askopenfilename(title="选择要重指的文件", initialdir=initial)
         if f:
             var.set(f)
 
@@ -2276,33 +2365,43 @@ class RefilingApp:
         for iid in tree.get_children():
             tree.delete(iid)
         tree.full_paths = {}
+        digest = row.get("ledger_hash") or row.get("hash") or ""
+        want = os.path.basename(row.get("attach") or "")
+        want_stem = os.path.splitext(want)[0]
+        exact = []
+        similar = []
         for root in (scope1.strip(), scope2.strip()):
             if not root or not os.path.isdir(root):
                 continue
             source = "源文件夹" if root == scope1.strip() else "附件文件夹"
-            digest = row.get("hash") or ""
-            candidates = []
             for full in rf_walk_files([root], include_archive=True):
                 if not os.path.isfile(full):
                     continue
+                name = os.path.basename(full)
+                stem = os.path.splitext(name)[0]
                 try:
                     h = rf_sha256(full)
                 except OSError:
                     continue
                 if digest and h == digest:
-                    candidates.append((full, "一致", "hit"))
-                elif os.path.basename(full) == row.get("attach"):
-                    candidates.append((full, "同内容待校验" if digest else "同名候选", "uncheck"))
-                if len(candidates) >= 12:
-                    break
-            for full, hit, tag in candidates:
-                iid = tree.insert("", "end",
-                                  values=(source, os.path.basename(full),
-                                          "%.0f KB" % (os.path.getsize(full) / 1024), hit),
-                                  tags=(tag,))
-                tree.full_paths[iid] = full
-        if not tree.get_children():
+                    exact.append((source, full, "一致", "hit"))
+                elif name == want:
+                    exact.append((source, full, "同内容待校验" if digest else "同名候选", "uncheck"))
+                elif not digest and len(want_stem) >= 2 and len(stem) >= 2 and (
+                        want_stem in stem or stem in want_stem):
+                    similar.append((source, full, "名称相近 · 待校验", "uncheck"))
+        shown = exact[:12]
+        if not shown:
+            shown = similar[:12]
+        if not shown:
             tree.insert("", "end", values=("—", "未找到候选", "—", "请手动指定"))
+            return
+        for source, full, hit, tag in shown:
+            iid = tree.insert("", "end",
+                              values=(source, os.path.basename(full),
+                                      "%.0f KB" % (os.path.getsize(full) / 1024), hit),
+                              tags=(tag,))
+            tree.full_paths[iid] = full
     def _apply_repair(self, fname, row, path, win):
         path = (path or "").strip()
         if not path or not os.path.exists(path):
@@ -2313,7 +2412,7 @@ class RefilingApp:
             messagebox.showerror(APP_NAME, "找不到对应底稿文件，无法修复。", parent=win)
             return
         try:
-            history = rf_repair_link(doc_path, row, path)
+            history = rf_repair_link(doc_path, row, path, getattr(self, "_scan_folder", ""))
         except Exception as exc:
             self.log("修复失败：" + str(exc))
             messagebox.showerror(APP_NAME, "修复失败：\n" + str(exc), parent=win)
@@ -2323,10 +2422,17 @@ class RefilingApp:
             digest = rf_sha256(path) if os.path.isfile(path) else ""
         except OSError:
             digest = ""
+        old_attach = row.get("attach", "")
         row.update(attach=name, final="—", target="附件\\" + name,
                    keep="—", picked=False, custom="", refs="1", repaired=True,
                    status="已重指 · 可归集", state="ok", check=True,
                    origin=path, found=name, hash=digest)
+        scan_root = getattr(self, "_scan_folder", "")
+        if scan_root:
+            try:
+                rf_ledger_repoint(scan_root, old_attach, fname, path)
+            except Exception as exc:
+                self.log("[断链修复] 台账同步失败：" + str(exc))
         self._refresh_after_repair(row)
         win.destroy()
         self.log("[断链修复] %s → %s（备份：%s）" % (row["display"], name, history))
@@ -2350,8 +2456,7 @@ class RefilingApp:
                     ptree.item(iid,
                                values=(row["src"], _pick_cell(row["display"]),
                                        _pick_cell(row["attach"]), _pick_cell(row["custom"], False),
-                                       row["final"],
-                                       row["refs"], row["status"], row["target"]),
+                                       row["final"], row["status"], self._display_target(row)),
                                tags=(row["state"],))
             self._repaint_checks()
             self.update_checked()
@@ -2589,7 +2694,12 @@ class RefilingApp:
     # ---------- 大窗口：链接归集清单 ----------
     def open_preview(self):
         if not getattr(self, "_scan_data", None):
-            messagebox.showinfo(APP_NAME, "请先选择底稿文件夹并点击「扫描链接」。",
+            folder = self.folder_var.get().strip()
+            if folder and os.path.isdir(folder):
+                # 未扫描时直接扫描并打开，让「打开链接清单」按钮立即可用
+                self.start_scan()
+                return
+            messagebox.showinfo(APP_NAME, "请先选择底稿文件夹。",
                                 parent=self.root)
             return
         if self.preview_window is not None:
@@ -2701,19 +2811,19 @@ class RefilingApp:
         table_frame = tk.Frame(win, bg=self.BG)
         table_frame.pack(fill="both", expand=True, padx=8, pady=6)
         cols = ("src", "display", "attach", "custom", "final",
-                "refs", "status", "target")
+                "status", "target")
         tree = ttk.Treeview(table_frame, columns=cols, show="tree headings",
                             selectmode="browse", style="LC.Treeview")
         headings = {"#0": "勾选", "src": "链接所在位置", "display": "链接显示文字",
                     "attach": "源文件名", "custom": "自定义名称*",
-                    "final": "统一后名称", "refs": "被引用次数", "status": "状态",
+                    "final": "统一后名称", "status": "状态",
                     "target": "归档文件名"}
         widths = {"#0": 44, "src": 152, "display": 134, "attach": 134,
-                  "custom": 138, "final": 138, "refs": 78,
+                  "custom": 138, "final": 138,
                   "status": 130, "target": 138}
         for col, text in headings.items():
-            tree.heading(col, text=text, anchor="w" if col not in ("#0", "refs") else "center")
-            tree.column(col, width=widths[col], anchor="w" if col not in ("#0", "refs") else "center",
+            tree.heading(col, text=text, anchor="w" if col != "#0" else "center")
+            tree.column(col, width=widths[col], anchor="w" if col != "#0" else "center",
                         minwidth=40, stretch=(col == "target"))
         tree.tag_configure("file", background=self.PANEL, foreground=self.TXT)
         tree.tag_configure("broken", foreground=self.DANGER_FG)
@@ -2799,8 +2909,7 @@ class RefilingApp:
                 iid = tree.insert(parent, "end", text="",
                                   values=(row["src"], _pick_cell(row["display"]),
                                           _pick_cell(row["attach"]), _pick_cell(row["custom"], False),
-                                          row["final"],
-                                          row["refs"], row["status"], self._display_target(row)),
+                                          row["final"], row["status"], self._display_target(row)),
                                   tags=(row["state"],))
                 self._row_state[iid] = {"kind": "row", "row": row, "checked": bool(row["check"]),
                                         "disabled": disabled, "parent": parent,
@@ -2936,8 +3045,7 @@ class RefilingApp:
         row["final"] = self._compute_final(row)
         self.tree.item(iid, values=(row["src"], _pick_cell(row["display"]),
                                     _pick_cell(row["attach"]), _pick_cell(row["custom"], False),
-                                    row["final"], row["refs"],
-                                    row["status"], self._display_target(row)),
+                                    row["final"], row["status"], self._display_target(row)),
                        tags=(row["state"],))
         self._update_pick_boxes(iid)
         self.update_checked()
@@ -3216,7 +3324,7 @@ class RefilingApp:
             messagebox.showerror(APP_NAME, "找不到对应底稿文件。", parent=self.preview_window)
             return
         try:
-            history = rf_repair_link(doc_path, row, path)
+            history = rf_repair_link(doc_path, row, path, getattr(self, "_scan_folder", ""))
         except Exception as exc:
             self.log("改选失败：" + str(exc))
             messagebox.showerror(APP_NAME, "改选失败：\n" + str(exc), parent=self.preview_window)

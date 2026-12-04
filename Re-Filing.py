@@ -49,7 +49,7 @@ except ImportError:
     shell = shellcon = None
     COM_AVAILABLE = False
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 APP_NAME = "Re-Filing"
 _RF_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
@@ -3094,8 +3094,9 @@ def _apply_recovered(row, cand, idx, name):
 def rf_recover_broken_rows(folder, data, extra_roots=None, idx=None):
     """扫描后对断链行用补充位置 + 默认位置找回一轮（只读，不改盘）。
 
-    返回 (找回条数, 剩余缺口)。缺口元素为 (底稿名, 行对象)，供弹窗列出
-    「底稿名 · 单元格 → 链接里写的文件名」。
+    返回 (找回条数, 相近待校验条数, 剩余缺口)。缺口只收完全没找到的行，
+    元素为 (底稿名, 行对象)，供弹窗列出「底稿名 · 单元格 → 链接里写的文件名」；
+    相近待校验行不进缺口弹窗，只在处理结果表提示。
     """
     search = rf_recovery_index(folder, extra_roots, idx)
     recovered = 0
@@ -3115,6 +3116,7 @@ def rf_recover_broken_rows(folder, data, extra_roots=None, idx=None):
                 continue
             if result == "similar":
                 similar += 1
+                continue
             remaining.append((fname, row))
     return recovered, similar, remaining
 
@@ -5776,7 +5778,7 @@ class RefilingApp:
             return
         self._finish_scan()
 
-    def _ask_missing_source_supplement(self, lines):
+    def _ask_missing_source_supplement(self, lines, similar=0):
         """自绘缺口弹窗：数字高亮 + 逐条清单 + 跳过/手工指定，返回是否手工指定。"""
         win = tk.Toplevel(self.root)
         win.title(APP_NAME + " · 补充搜索位置")
@@ -5800,6 +5802,10 @@ class RefilingApp:
         n.pack(side="left")
         tk.Label(intro, text=" 处链接没有找到对应源文件：", bg=self.SURFACE, fg=self.TXT,
                  font=self._note_font(), anchor="w").pack(side="left")
+        if similar:
+            tk.Label(box, text="另有 %d 处已找到名称相近文件，已标待校验，不在下方重复列出。"
+                     % similar, bg=self.SURFACE, fg=self.TXT_DIM,
+                     font=self._note_font(), anchor="w").pack(**pad, pady=(6, 0))
 
         lst = tk.Frame(box, bg="#F1F5F9", highlightbackground=self.LINE,
                        highlightthickness=1)
@@ -5856,13 +5862,15 @@ class RefilingApp:
         if similar:
             self.log("候选位置发现 %d 条名称相近文件，仅标待校验、未自动改写；请在主界面核对后自行修复。" % similar)
         if not remaining_rows:
+            if similar:
+                self.log("这些相近待校验行已列入处理结果，不再要求补充搜索位置。")
             return
 
         folder = state.get("folder", "")
         lines = ["%s · %s → %s" % (fn, r.get("cell") or "（未知单元格）",
                                   r.get("attach") or "（未知文件）")
                  for fn, r in remaining_rows]
-        answer = self._ask_missing_source_supplement(lines)
+        answer = self._ask_missing_source_supplement(lines, similar=similar)
         if not answer:
             self.log("已跳过补充搜索：%d 处断链行保持断链状态。" % len(remaining_rows))
             return

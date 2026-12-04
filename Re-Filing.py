@@ -36,8 +36,42 @@ try:
 except ImportError:
     comtypes = auto = None
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 APP_NAME = "Re-Filing"
+
+# 扫描进度：单例操作，用模块级快照跨后台线程与 UI 轮询传递。
+# 取消只在扫描期间挂 Event；其他调用 hash/遍历的代码不受影响。
+_RF_SCAN = {"cancel": None, "done": False, "data": None,
+            "changes": None, "error": "", "cancelled": False, "folder": ""}
+_RF_SCAN_PROGRESS = {"phase": "", "done": 0, "total": 0, "detail": "",
+                     "target": "", "reason": "", "indeterminate": False}
+
+
+class RFScanCancelled(Exception):
+    """用户在进度窗点了「停止检测」。"""
+
+
+def rf_scan_tick(detail=None, phase=None, done=None, total=None, indeterminate=None,
+                 target=None, reason=None):
+    """报告扫描进度；已请求停止则抛 RFScanCancelled 中断当前扫描。"""
+    cancel = _RF_SCAN.get("cancel")
+    if cancel is not None and cancel.is_set():
+        raise RFScanCancelled()
+    p = _RF_SCAN_PROGRESS
+    if phase is not None:
+        p["phase"] = str(phase)
+    if detail is not None:
+        p["detail"] = str(detail)
+    if done is not None:
+        p["done"] = int(done)
+    if total is not None:
+        p["total"] = int(total)
+    if indeterminate is not None:
+        p["indeterminate"] = bool(indeterminate)
+    if target is not None:
+        p["target"] = str(target)
+    if reason is not None:
+        p["reason"] = str(reason)
 
 # 发布页地址（工具栏「发布页」入口）。换仓库只改这一处。
 RELEASE_PAGE_URL = "https://github.com/YehOlt/Re-Filing/releases"
@@ -348,9 +382,13 @@ def rf_doc_locked(path):
 
 def rf_sha256(path):
     h = hashlib.sha256()
+    n = 0
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
+            n += 1
+            if n % 4 == 0:
+                rf_scan_tick(detail=os.path.basename(path))
     return h.hexdigest()
 
 
@@ -658,6 +696,7 @@ def rf_walk_files(roots, include_archive=False):
                 key = os.path.normcase(os.path.abspath(full))
                 if key not in seen:
                     seen.add(key)
+                    rf_scan_tick(detail=n)
                     yield full
 
 
@@ -718,12 +757,16 @@ def rf_find_by_index(idx, name, digest=""):
     base = os.path.basename(name)
     candidates = idx["by_name"].get(base.lower(), [])
     if digest:
+        rf_scan_tick(phase="按内容标记找回源文件", indeterminate=True)
         for full in candidates:
+            rf_scan_tick(detail=os.path.basename(full))
             if rf_hash_cached(full, idx) == digest:
                 return full
         for full in idx["all"]:
+            rf_scan_tick(detail=os.path.basename(full))
             if rf_hash_cached(full, idx) == digest:
                 return full
+        rf_scan_tick(indeterminate=False)
     return candidates[0] if candidates else None
 
 
@@ -793,9 +836,13 @@ def rf_scan_folder(folder, scan_sub=True):
             ext = os.path.splitext(n)[1].lower()
             if ext in OFFICE_EXT or ext in OLD_EXT:
                 files.append(os.path.join(root, n))
+    rf_scan_tick(phase="建立文件索引", done=0, total=0)
     idx = rf_build_index(folder)
-    for path in sorted(files):
+    ordered = sorted(files)
+    rf_scan_tick(phase="解析底稿", done=0, total=len(ordered))
+    for i, path in enumerate(ordered, 1):
         fname = os.path.basename(path)
+        rf_scan_tick(phase="解析底稿", done=i, detail=fname, indeterminate=False)
         ext = os.path.splitext(fname)[1].lower()
         root_doc = rf_is_root_doc(path, folder)
         if ext in OLD_EXT:
@@ -805,6 +852,8 @@ def rf_scan_folder(folder, scan_sub=True):
         else:
             try:
                 rows = rf_scan_one(path, folder, idx)
+            except RFScanCancelled:
+                raise
             except Exception:
                 rows = [rf_skip_row(fname, "解析异常 · 跳过", path, ext)]
         if not root_doc:
@@ -1190,9 +1239,20 @@ def rf_download_verified_exe(manifest, dest_dir, on_progress=None, timeout=30):
                 pass
 
 
-def rf_launch_verified_exe(path):
+def rf_updated_from_arg(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    for arg in args:
+        if str(arg).startswith("--updated-from="):
+            return str(arg).split("=", 1)[1]
+    return ""
+
+
+def rf_launch_verified_exe(path, updated_from=""):
     try:
-        subprocess.Popen([path], close_fds=True)
+        args = [path]
+        if updated_from:
+            args.append("--updated-from=" + str(updated_from))
+        subprocess.Popen(args, close_fds=True)
         return True, ""
     except Exception as exc:
         return False, str(exc)
@@ -1891,6 +1951,8 @@ def rf_find_portable(idx, path, key, size, old_hash, folder):
         if root not in roots:
             roots.append(root)
     base = os.path.basename(path).lower()
+    rf_scan_tick(phase="在常用目录查找改名后的源文件", indeterminate=True,
+                 reason="原目录也没找到：扩大到桌面、文档、OneDrive 等常用位置按内容标记找，避免误判成已删除（只找不改）")
     for cand in rf_walk_files(roots, include_archive=False):
         if os.path.basename(cand).lower() != base:
             continue
@@ -1917,9 +1979,14 @@ def rf_find_portable(idx, path, key, size, old_hash, folder):
 def rf_ledger_check(folder, idx=None):
     """只读检测台账条目的源文件变更，不写盘。"""
     ledger = rf_ledger_load(folder)
+    items = ledger["items"]
+    rf_scan_tick(phase="检测源文件变更", done=0, total=len(items), indeterminate=False,
+                 detail="", target="", reason="")
     idx = rf_ledger_index(folder, idx)
     changes = []
-    for it in ledger["items"]:
+    for i, it in enumerate(items, 1):
+        rf_scan_tick(phase="检测源文件变更", done=i, indeterminate=False,
+                     detail="", target="", reason="")
         path = rf_resolve_path(it.get("path", ""))
         key = it.get("key", "")
         old_hash = it.get("hash", "")
@@ -1940,6 +2007,9 @@ def rf_ledger_check(folder, idx=None):
                     found = c
                     break
         else:
+            if path:
+                rf_scan_tick(target=os.path.basename(path),
+                             reason="登记的外部源文件路径不存在了，先确认它是不是换了名字或位置（只找不改）")
             if key:
                 found = rf_find_by_index(idx, path, key)
             if not found and old_hash and old_hash != key:
@@ -1951,7 +2021,10 @@ def rf_ledger_check(folder, idx=None):
             if not found and path:
                 parent = os.path.dirname(path)
                 if parent and os.path.isdir(parent):
+                    rf_scan_tick(phase="在原目录查找改名后的源文件", indeterminate=True,
+                                 reason="登记路径不存在：看看它是不是在原文件夹里改了名（只找不改）")
                     for n in os.listdir(parent):
+                        rf_scan_tick(detail=n)
                         cand = os.path.join(parent, n)
                         if not os.path.isfile(cand):
                             continue
@@ -3902,12 +3975,160 @@ class RefilingApp:
         if not folder or not os.path.isdir(folder):
             messagebox.showinfo(APP_NAME, "请先选择有效的底稿文件夹。", parent=self.root)
             return
+        if getattr(self, "_scanning", False):
+            return
+        self._scanning = True
         self.log("底稿文件夹：" + folder)
+        cancel = threading.Event()
+        _RF_SCAN.update({"cancel": cancel, "done": False, "data": None,
+                         "changes": None, "error": "", "cancelled": False,
+                         "folder": folder})
+        _RF_SCAN_PROGRESS.update({"phase": "准备扫描", "done": 0, "total": 0,
+                                  "detail": "正在读取底稿文件夹…", "target": "",
+                                  "reason": "", "indeterminate": False})
+        self._open_scan_progress()
+        scan_sub = self.subdir_var.get()
+
+        def worker():
+            try:
+                data = rf_scan_folder(folder, scan_sub)
+                _RF_SCAN["data"] = data
+                if cancel.is_set():
+                    raise RFScanCancelled()
+                _ledger, changes = rf_ledger_check(folder)
+                _RF_SCAN["changes"] = changes
+            except RFScanCancelled:
+                _RF_SCAN["cancelled"] = True
+            except Exception as exc:
+                _RF_SCAN["error"] = str(exc)
+            finally:
+                _RF_SCAN["done"] = True
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.root.after(80, self._poll_scan_progress)
+
+    def _open_scan_progress(self):
+        """进度窗：显示阶段/当前文件，可随时停止；停止只中断本次检测。"""
+        win = tk.Toplevel(self.root)
+        win.title(APP_NAME + " · 正在扫描")
+        win.configure(bg=self.BG)
+        win.transient(self.root)
+        win.resizable(False, False)
+        box = tk.Frame(win, bg=self.SURFACE, highlightbackground="#D5D5D5",
+                       highlightthickness=1)
+        box.pack(fill="both", expand=True, padx=12, pady=12)
+        self._scan_phase_var = tk.StringVar(value="准备扫描")
+        self._scan_target_var = tk.StringVar(value="")
+        self._scan_reason_var = tk.StringVar(value="")
+        self._scan_detail_var = tk.StringVar(value="正在读取底稿文件夹…")
+        tk.Label(box, textvariable=self._scan_phase_var, bg=self.SURFACE, fg=self.TXT,
+                 font=(self.FONT, 12, "bold"), anchor="w").pack(fill="x", padx=16, pady=(14, 6))
+        tk.Label(box, textvariable=self._scan_target_var, bg=self.SURFACE, fg=self.TXT,
+                 font=self._note_font(), anchor="w", justify="left", wraplength=628).pack(fill="x", padx=16)
+        tk.Label(box, textvariable=self._scan_reason_var, bg=self.SURFACE, fg=self.TXT_DIM,
+                 font=self._note_font(), anchor="w", justify="left", wraplength=628).pack(fill="x", padx=16, pady=(4, 0))
+        tk.Label(box, textvariable=self._scan_detail_var, bg=self.SURFACE, fg=self.TXT_DIM,
+                 font=self._note_font(), anchor="w", justify="left", wraplength=628).pack(fill="x", padx=16, pady=(4, 0))
+        self._scan_bar = ttk.Progressbar(box, mode="determinate", maximum=100, value=0)
+        self._scan_bar.pack(fill="x", padx=16, pady=(12, 4))
+        self._scan_pct_var = tk.StringVar(value="0%")
+        tk.Label(box, textvariable=self._scan_pct_var, bg=self.SURFACE, fg=self.TXT_DIM,
+                 font=self._note_font(), anchor="e").pack(fill="x", padx=16)
+        tk.Label(box, text="这一步只读：不改动附件、不写台账；可随时点「停止检测」退出。",
+                 bg=self.SURFACE, fg=self.TXT_DIM, font=self._note_font(),
+                 anchor="w", justify="left", wraplength=628).pack(fill="x", padx=16, pady=(6, 2))
+        tk.Frame(box, bg=self.LINE, height=1).pack(fill="x", padx=16, pady=(6, 6))
+        stop = self._outline_btn(box, "停止检测", self._stop_scan)
+        stop.pack(side="right", padx=16, pady=(0, 12))
+        self._scan_stop_btn = stop
+        win.protocol("WM_DELETE_WINDOW", self._stop_scan)
+        win.update_idletasks()
+        px = self.root.winfo_rootx() + self.root.winfo_width() // 2
+        py = self.root.winfo_rooty() + self.root.winfo_height() // 2
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        w, h = min(680, sw - 24), min(340, sh - 24)
+        x = max(0, min(px - w // 2, sw - w))
+        y = max(0, min(py - h // 2, sh - h))
+        win.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        win.grab_set()
+        win.lift()
+        win.focus_force()
+        self._scan_progress_win = win
+        self._scan_bar_mode = "det"
+
+    def _stop_scan(self):
+        cancel = _RF_SCAN.get("cancel")
+        if cancel is not None:
+            cancel.set()
+        # 扫描可能刚好在点击瞬间结束并销毁进度窗；控件已失效时只记录请求即可。
         try:
-            data = rf_scan_folder(folder, self.subdir_var.get())
-        except Exception as exc:
-            self.log("扫描失败：" + str(exc))
-            messagebox.showerror(APP_NAME, "扫描失败：\n" + str(exc), parent=self.root)
+            btn = getattr(self, "_scan_stop_btn", None)
+            if btn is not None and getattr(btn, "_br_enabled", False):
+                btn._br_enabled = False
+                btn._br_repaint()
+            self._scan_phase_var.set("正在停止…")
+            self._scan_detail_var.set("已请求停止，正在退出当前查找。")
+        except tk.TclError:
+            pass
+        self.log("已请求停止扫描：本次不改动附件。")
+
+    def _poll_scan_progress(self):
+        p = _RF_SCAN_PROGRESS
+        phase = p.get("phase") or "正在扫描"
+        done, total = p.get("done", 0), p.get("total", 0)
+        self._scan_phase_var.set(phase + ("（%d/%d）" % (done, total) if total else ""))
+        target = p.get("target") or ""
+        reason = p.get("reason") or ""
+        detail = p.get("detail") or ""
+        self._scan_target_var.set(("要找的源文件：" + target) if target else "")
+        self._scan_reason_var.set(("为什么找：" + reason) if reason else "")
+        self._scan_detail_var.set(detail if not detail or phase == "正在停止…"
+                                  else ("正在检查：" + detail))
+        if p.get("indeterminate"):
+            if self._scan_bar_mode != "ind":
+                self._scan_bar.configure(mode="indeterminate")
+                self._scan_bar.start(12)
+                self._scan_bar_mode = "ind"
+            self._scan_pct_var.set("查找中…")
+        else:
+            if self._scan_bar_mode != "det":
+                self._scan_bar.stop()
+                self._scan_bar.configure(mode="determinate")
+                self._scan_bar_mode = "det"
+            pct = 0
+            if total:
+                ratio = min(1.0, done / float(total))
+                pct = int(ratio * 40) if phase == "解析底稿" else int(40 + ratio * 60)
+            self._scan_bar["value"] = pct
+            self._scan_pct_var.set("%d%%" % pct)
+        if not _RF_SCAN.get("done"):
+            self.root.after(80, self._poll_scan_progress)
+            return
+        self._finish_scan()
+
+    def _finish_scan(self):
+        state = dict(_RF_SCAN)
+        win = getattr(self, "_scan_progress_win", None)
+        if win is not None:
+            try:
+                win.grab_release()
+            except tk.TclError:
+                pass
+            win.destroy()
+            self._scan_progress_win = None
+        _RF_SCAN.update({"cancel": None, "done": False, "data": None,
+                         "changes": None, "error": "", "cancelled": False, "folder": ""})
+        _RF_SCAN_PROGRESS.update({"phase": "", "done": 0, "total": 0, "detail": "",
+                                  "target": "", "reason": "", "indeterminate": False})
+        self._scanning = False
+        folder = state.get("folder", "")
+        if state.get("error"):
+            self.log("扫描失败：" + state["error"])
+            messagebox.showerror(APP_NAME, "扫描失败：\n" + state["error"], parent=self.root)
+            return
+        data = state.get("data")
+        if data is None:
+            self.log("扫描已停止（未改动附件）。")
             return
         self.scan_files = [(f["file"], f["rows"]) for f in data]
         self._scan_data = data
@@ -3917,19 +4138,23 @@ class RefilingApp:
         self.log("扫描完成：%d 份底稿 / %d 条链接。" % (nfiles, nlinks))
         if not nlinks:
             self.log("未发现可识别的本地链接。")
-        self._report_ledger_changes(folder, "扫描")
+        if state.get("cancelled"):
+            self.log("已停止源文件检测（未改动附件）：本次未比对外部源文件，可自行强制重指或忽略。")
+        else:
+            self._report_ledger_changes(folder, "扫描", changes=state.get("changes"))
         self._has_result = True
         self.update_status()
         self.show_summary()
         self.open_preview()
 
-    def _report_ledger_changes(self, folder, when):
+    def _report_ledger_changes(self, folder, when, changes=None):
         # 扫描阶段只读检测，不写盘：真正同步放到用户点「归集勾选」之后
-        try:
-            _ledger, changes = rf_ledger_check(folder)
-        except Exception as exc:
-            self.log("源文件记录检测失败：" + str(exc))
-            return
+        if changes is None:
+            try:
+                _ledger, changes = rf_ledger_check(folder)
+            except Exception as exc:
+                self.log("源文件记录检测失败：" + str(exc))
+                return
         # 把台账比对结论写回清单行；源文件有变动的行开放勾选，供归集时同步
         marked = 0
         pending = 0
@@ -4081,13 +4306,12 @@ class RefilingApp:
                 messagebox.showerror(APP_NAME, "更新下载失败：\n" + err, parent=self.root)
                 return
             self.log("下载完成并通过校验：" + path)
-            ok, err = rf_launch_verified_exe(path)
+            ok, err = rf_launch_verified_exe(path, updated_from=VERSION)
             if not ok:
                 messagebox.showerror(APP_NAME, "新版已下载但启动失败：\n" + err,
                                      parent=self.root)
                 return
-            messagebox.showinfo(APP_NAME, "已启动新版本 %s；旧版即将退出。" % latest,
-                                parent=self.root)
+            self.log("已启动新版本 %s；旧版退出。" % latest)
             self.on_closing()
 
         self.root.after(100, poll)
@@ -5093,6 +5317,9 @@ def main():
         return
     root = tk.Tk()
     app = RefilingApp(root)
+    updated_from = rf_updated_from_arg()
+    if updated_from:
+        app.log("已由旧版 v%s 更新而来。" % updated_from)
     root.protocol("WM_DELETE_WINDOW", app.on_closing)
     root.mainloop()
 

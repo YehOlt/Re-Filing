@@ -6,6 +6,7 @@
 
 # ---------- 基础工具与 UI 底层 ----------
 import base64
+import copy
 import ctypes
 import hashlib
 import zipfile
@@ -16,6 +17,7 @@ import queue
 import re
 import subprocess
 import threading
+import traceback
 import webbrowser
 from urllib.parse import urlparse, unquote, quote
 import urllib.request
@@ -49,7 +51,7 @@ except ImportError:
     shell = shellcon = None
     COM_AVAILABLE = False
 
-VERSION = "0.4.2"
+VERSION = "0.5.0"
 APP_NAME = "Re-Filing"
 _RF_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
@@ -64,6 +66,110 @@ _RF_SCAN_PROGRESS = {"phase": "", "done": 0, "total": 0, "detail": "",
 _RF_SUPP_PROGRESS = {"done": False, "msg": "", "files": 0, "hit": 0, "error": ""}
 # 老格式 COM 读取会话：停止检测时可即时强杀本次新起的 Office 进程
 _RF_LEGACY_STATE = {"pids": set(), "abort": None}
+_RF_CRASH_LOG = os.path.join(tempfile.gettempdir(), "Re-Filing_crash.log")
+_RF_RUN_DIR = os.path.join(os.path.expanduser("~"), "Documents", "Re-Filing")
+_RF_RUN_LOG = os.path.join(_RF_RUN_DIR, "run.log")
+_RF_CRASH_HOOKED = False
+_RF_RUN_LIMIT = 512 * 1024
+
+
+def _rf_run_write(text):
+    """追加一行到 Documents\\Re-Filing\\run.log；写不下时保留尾部。"""
+    try:
+        os.makedirs(_RF_RUN_DIR, exist_ok=True)
+        if os.path.isfile(_RF_RUN_LOG) and os.path.getsize(_RF_RUN_LOG) > _RF_RUN_LIMIT:
+            with open(_RF_RUN_LOG, "r", encoding="utf-8", errors="replace") as f:
+                tail = f.read()[-_RF_RUN_LIMIT // 2:]
+            with open(_RF_RUN_LOG, "w", encoding="utf-8") as f:
+                f.write("（前面的记录已截断）\n" + tail)
+        with open(_RF_RUN_LOG, "a", encoding="utf-8") as f:
+            f.write(text)
+    except Exception:
+        pass
+
+
+def _rf_run_log(message, _skip=1, code_only=False):
+    """控制台风格打点：毫秒时间 + 触发位置（函数名:行号）+ 事件。
+    code_only=True 时丢弃给人看的文案，只留代码位置。"""
+    try:
+        f = sys._getframe(_skip)
+        where = "%s:%d" % (f.f_code.co_name, f.f_lineno)
+    except Exception:
+        where = "?:?"
+    now = time.time()
+    stamp = time.strftime("%H:%M:%S", time.localtime(now)) + ".%03d" % int(now % 1 * 1000)
+    body = "" if code_only else str(message)
+    line = "%s  %-26s  %s\n" % (stamp, where, body)
+    _rf_run_write(line)
+    return line
+
+
+def _rf_trace(tag, **kv):
+    """长操作逐项打点：事件名 + 关键字段；触发位置由 _rf_run_log 补齐。"""
+    parts = [tag]
+    for k, v in kv.items():
+        if v is not None and v != "":
+            parts.append("%s=%s" % (k, v))
+    return _rf_run_log(" ".join(parts), _skip=2)
+
+
+def _rf_wrap_click(label, command):
+    """按钮点击打点：进入/返回成对记录，末尾只有 ENTER 即为崩点。"""
+    if not callable(command):
+        return command
+    fn = getattr(command, "__name__", None) or type(command).__name__
+
+    def wrapped(*args, **kwargs):
+        _rf_run_log('CLICK btn="%s" fn=%s' % (label, fn))
+        _rf_run_log("CALL %s ENTER" % fn)
+        try:
+            result = command(*args, **kwargs)
+        except BaseException:
+            _rf_run_log("CALL %s RAISE" % fn)
+            raise
+        _rf_run_log("CALL %s EXIT" % fn)
+        return result
+
+    wrapped.__name__ = fn
+    return wrapped
+
+
+def _rf_record_crash(kind, exc, tb):
+    block = "\n[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), kind)
+    try:
+        block += "".join(traceback.format_exception(type(exc), exc, tb))
+    except Exception:
+        block += "%s: %s\n" % (type(exc).__name__, exc)
+    _rf_run_write(block)
+    try:
+        with open(_RF_CRASH_LOG, "a", encoding="utf-8") as f:
+            f.write(block)
+    except Exception:
+        pass
+
+
+def rf_install_crash_log():
+    global _RF_CRASH_HOOKED
+    if _RF_CRASH_HOOKED:
+        return
+    _RF_CRASH_HOOKED = True
+    base_sys_hook = sys.excepthook
+    base_tk_hook = tk.Tk.report_callback_exception
+
+    def sys_hook(t, v, tb):
+        _rf_record_crash("EXC sys", v, tb)
+        base_sys_hook(t, v, tb)
+
+    def tk_hook(self, exc, val, tb):
+        _rf_record_crash("EXC tk", val, tb)
+        base_tk_hook(self, exc, val, tb)
+
+    def thread_hook(args):
+        _rf_record_crash("EXC thread", args.exc_value, args.exc_traceback)
+
+    sys.excepthook = sys_hook
+    tk.Tk.report_callback_exception = tk_hook
+    threading.excepthook = thread_hook
 
 
 class RFScanCancelled(Exception):
@@ -296,6 +402,9 @@ SKIP_DIRS = {"_history"}
 ARCHIVE_DIR = "附件"
 COLLECTIBLE = {"ok", "renamed", "lan", "folder"}
 LEGACY_READ_TIMEOUT = 20  # 单份老格式 COM 读取超时（秒），超时强杀本次进程
+# 老格式只读结果缓存（仅本次进程）：绝对路径 -> (内容 sha256, rows)。
+# 内容未变时直接复用上一轮结果，避免重复起 COM 打开同一份底稿。
+_RF_LEGACY_CACHE = {}
 
 
 def rf_office_exe_name(prog_id):
@@ -1182,7 +1291,7 @@ def rf_repair_busy_guard(fn):
 def rf_status_text(state):
     return {"ok": "可归集 · 勾选后复制", "renamed": "断链 · 已改名，待重指",
             "broken": "断链 · 待重指",
-            "folder": "文件夹 · 名称不可改", "lan": "局域网 · 仅复制",
+            "folder": "文件夹 · 名称不可改", "lan": "局域网 · 可归集",
             "archived": "已在归集目录 · 不处理", "off": "范围外 · 默认不勾选",
             "subdir": "子目录底稿 · 默认不处理", "invalid": "格式异常 · 已跳过"}.get(state, state)
 
@@ -1204,6 +1313,7 @@ def rf_is_root_doc(path, folder):
 
 
 def rf_scan_folder(folder, scan_sub=True):
+    _rf_trace("SCAN_FOLDER_BEGIN")
     result = []
     files = []
     for root, dirs, names in os.walk(folder):
@@ -1220,11 +1330,26 @@ def rf_scan_folder(folder, scan_sub=True):
     rf_scan_tick(phase="解析底稿", done=0, total=len(ordered))
     for i, path in enumerate(ordered, 1):
         fname = os.path.basename(path)
+        _rf_trace("SCAN_DOC", n="%d/%d" % (i, len(ordered)), f=fname)
         rf_scan_tick(phase="解析底稿", done=i, detail=fname, indeterminate=False)
         ext = os.path.splitext(fname)[1].lower()
         root_doc = rf_is_root_doc(path, folder)
         if ext in OLD_EXT:
-            rows = rf_scan_legacy(path, folder, idx)
+            key = os.path.normcase(os.path.abspath(path))
+            try:
+                digest = rf_sha256(path)
+            except OSError:
+                digest = ""
+            cached = _RF_LEGACY_CACHE.get(key)
+            if cached and digest and cached[0] == digest:
+                _rf_trace("SCAN_LEGACY_CACHE", f=fname, n=len(cached[1]))
+                rows = copy.deepcopy(cached[1])
+            else:
+                _rf_trace("SCAN_LEGACY_READ", f=fname)
+                rows = rf_scan_legacy(path, folder, idx)
+                if digest and rows and not any(
+                        "读取失败" in str(r.get("status") or "") for r in rows):
+                    _RF_LEGACY_CACHE[key] = (digest, copy.deepcopy(rows))
         elif not zipfile.is_zipfile(path):
             rows = [rf_skip_row(fname, "格式异常 · 跳过（不是有效的 Office 文件）", path, ext)]
         else:
@@ -1244,6 +1369,7 @@ def rf_scan_folder(folder, scan_sub=True):
                 r["final"] = "—"
                 r["refs"] = "—"
         result.append({"file": fname, "rows": rows, "path": path})
+    _rf_trace("SCAN_FOLDER_END", n=len(result))
     rf_count_refs(result)
     return result
 
@@ -1277,6 +1403,7 @@ def rf_scan_one(path, root_folder, index=None):
         for part in z.namelist():
             if not part.endswith(".xml") or part.endswith(".rels"):
                 continue
+            _rf_trace("SCAN_PART", f=os.path.basename(path), p=part)
             txt = rf_part_text(z, part, True)
             links = rf_hyperlinks_from_xml(txt)
             if not links:
@@ -1500,10 +1627,11 @@ def rf_op_log_state(path, arch):
     return ver, created, updated, last_hash
 
 
-def rf_op_log(folder, action, lines, when=None):
+def rf_op_log(folder, action, lines):
     """追加一条结构化审计记录到 auditlog.jsonl（每行一条 JSON，UTF-8）。
     lines 为「标签：值」字符串列表，转成字段；只追加，不覆盖。
-    同一附件按事件顺序维护 ver / created / updated，内容变化才递增版本。"""
+    同一附件按事件顺序维护 ver / created / updated，内容变化才递增版本。
+    记录时间一律取当前操作时间。"""
     if not folder:
         return
     history = os.path.join(folder, ARCHIVE_DIR, "_history")
@@ -1517,7 +1645,7 @@ def rf_op_log(folder, action, lines, when=None):
     arch_text = fields.get("附件名称", "")
     arch = rf_log_arch_key(arch_text).lower()
     prior_ver, created, updated, last_hash = rf_op_log_state(path, arch)
-    at = when or time.strftime("%Y-%m-%dT%H:%M:%S")
+    at = time.strftime("%Y-%m-%dT%H:%M:%S")
     mark = fields.get("内容标记完整", "") or fields.get("内容标记", "")
     if "→" in mark:
         old_hash, new_hash = [x.strip() for x in mark.split("→", 1)]
@@ -1534,7 +1662,7 @@ def rf_op_log(folder, action, lines, when=None):
            "ver": ver, "created": created, "updated": updated,
            "cell": fields.get("底稿位置", ""), "display": fields.get("显示名称", ""),
            "arch": arch, "arch_text": arch_text, "src": fields.get("源文件", ""),
-           "old": old_hash, "new": new_hash, "note": ""}
+           "old": old_hash, "new": new_hash}
     for k in ("内容标记完整",):
         fields.pop(k, None)
     with open(path, "a", encoding="utf-8") as f:
@@ -1562,7 +1690,7 @@ def rf_history_records(oplog_text):
 
 
 def rf_digest_map_from_oplog(oplog_text):
-    """流水 → {附件小写名: 最近一条的 new 哈希}，改名旧名也指向同一哈希。"""
+    """流水 → {附件小写名: 最近一条的 new hash}，改名旧名也指向同一hash。"""
     out = {}
     for rec in rf_history_records(oplog_text):
         digest = str(rec.get("new") or "").strip().lower()
@@ -1615,7 +1743,7 @@ def rf_history_digest(oplog_text):
             else:
                 entries.append("%s，%s将 %s 的源文件位置从 %s 变更为 %s（文件名 %s 未变）。" %
                                (when, actor, target, old_dir, new_dir, old_name))
-        elif action in ("源文件内容已更新", "替换", "受控替换") and (old or new):
+        elif action == "源文件内容已更新" and (old or new):
             entries.append("%s，%s将 %s 更替为 v%s（源文件路径未变）。" %
                            (when, actor, target, str(rec.get("ver", "?"))))
         elif action == "改名归档附件" and "→" in attach:
@@ -1660,7 +1788,7 @@ def rf_history_raw(oplog_text):
         lines = ["%s　%s　%s" % (when, action, ver_text)]
         lines.append("　写入工具：%s" % str(rec.get("tool") or "未标注"))
         lines.append("　操作者：%s" % str(rec.get("by") or "未知用户"))
-        for label, key in (("底稿位置", "cell"), ("显示名称", "display"),
+        for label, key in (("底稿位置", "cell"), ("归档时显示名称", "display"),
                            ("附件名称", "arch"), ("源文件", "src")):
             v = str(rec.get(key, ""))
             if v:
@@ -1681,9 +1809,6 @@ def rf_history_raw(oplog_text):
             lines.append("　首次登记：%s" % created)
         if updated:
             lines.append("　最近更替：%s" % updated)
-        note = str(rec.get("note", ""))
-        if note:
-            lines.append("　备注：%s" % note)
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
@@ -1714,6 +1839,53 @@ def rf_verify_records(oplog_text):
     return latest
 
 
+def rf_verify_version_actor(oplog_text):
+    """按附件找「把 ver 递增到当前值的那次操作」的 (操作人, 时间)。
+
+    更名/移动不升版，故取首次达到最高 ver 的那条记录，而不是最后一条；
+    改名前后的记录按别名归并。返回 {附件小写名: (by, at)}。
+    """
+    alias = {}
+    grouped = {}
+    for rec in rf_history_records(oplog_text):
+        raw = re.sub(r"（[^）]*）\s*$", "", str(rec.get("arch") or "").strip())
+        parts = [x.strip() for x in raw.split("→") if x.strip()]
+        if not parts:
+            continue
+        new_key = parts[-1].lower()
+        if len(parts) > 1:
+            old_key = parts[0].lower()
+            if old_key and old_key != new_key:
+                alias[old_key] = new_key
+        grouped.setdefault(new_key, []).append(rec)
+    merged = {}
+    for key, recs in grouped.items():
+        k = key
+        seen = set()
+        while k in alias and k not in seen:
+            seen.add(k)
+            k = alias[k]
+        merged.setdefault(k, []).extend(recs)
+    out = {}
+
+    def ver_of(rec):
+        try:
+            return int(rec.get("ver", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    for key, recs in merged.items():
+        top = max((ver_of(r) for r in recs), default=0)
+        if not top:
+            continue
+        for rec in recs:
+            if ver_of(rec) == top:
+                out[key] = (str(rec.get("by") or "").strip(),
+                            str(rec.get("at") or "").strip())
+                break
+    return out
+
+
 def rf_verify_attach_files(folder):
     """附件夹下所有文件的小写名 → 路径，跳过 _history。"""
     out = {}
@@ -1728,8 +1900,9 @@ def rf_verify_attach_files(folder):
 
 
 def rf_history_verify(folder, oplog_text):
-    """核对流水中记录的 new 哈希与附件夹实际文件哈希，返回逐附件结果。"""
+    """核对流水中记录的 new hash与附件夹实际文件hash，返回逐附件结果。"""
     latest = rf_verify_records(oplog_text)
+    actors = rf_verify_version_actor(oplog_text)
     files = rf_verify_attach_files(folder)
     rows = []
     for key, rec in latest.items():
@@ -1744,7 +1917,7 @@ def rf_history_verify(folder, oplog_text):
             except OSError:
                 actual = ""
         if not rec_hash:
-            status = "无哈希记录"
+            status = "无hash记录"
         elif not path:
             status = "缺失"
         elif not actual:
@@ -1753,9 +1926,13 @@ def rf_history_verify(folder, oplog_text):
             status = "一致"
         else:
             status = "不一致"
+        actor, version_at = actors.get(key, ("", ""))
         rows.append({"arch": display, "status": status, "ver": rec.get("ver", ""),
                      "recorded": rec_hash, "actual": actual, "path": path,
-                     "at": str(rec.get("at") or ""), "cell": str(rec.get("cell") or ""),
+                     "actor": actor or "—",
+                     "at": version_at or str(rec.get("at") or ""),
+                     "last_at": str(rec.get("at") or ""),
+                     "cell": str(rec.get("cell") or ""),
                      "src": str(rec.get("src") or ""), "tool": str(rec.get("tool") or "")})
     known = {r["path"].lower() for r in rows if r["path"]} | set(latest)
     for key, path in files.items():
@@ -1767,8 +1944,9 @@ def rf_history_verify(folder, oplog_text):
             actual = ""
         rows.append({"arch": os.path.basename(path), "status": "无记录", "ver": "",
                      "recorded": "", "actual": actual, "path": path,
-                     "at": "", "cell": "", "src": "", "tool": ""})
-    order = {"不一致": 0, "缺失": 1, "读取失败": 2, "无哈希记录": 3, "一致": 4, "无记录": 5}
+                     "actor": "—", "at": "", "last_at": "",
+                     "cell": "", "src": "", "tool": ""})
+    order = {"不一致": 0, "缺失": 1, "读取失败": 2, "无hash记录": 3, "一致": 4, "无记录": 5}
     rows.sort(key=lambda r: (order.get(r["status"], 9), r["arch"].lower()))
     return rows
 
@@ -1784,7 +1962,7 @@ def rf_verify_advice(status):
 
 
 def rf_verify_report_text(folder, rows, when=None):
-    """把 hash核验 结果渲染成可留证的纯文本报告：哈希一律完整 64 位，不截断。"""
+    """把 hash核验 结果渲染成可留证的纯文本报告：hash一律完整 64 位，不截断。"""
     at = when or time.strftime("%Y-%m-%dT%H:%M:%S")
     counts = {}
     for row in rows:
@@ -1794,7 +1972,7 @@ def rf_verify_report_text(folder, rows, when=None):
         "生成时间：%s" % at.replace("T", " "),
         "工具版本：Re-Filing v%s" % VERSION,
         "底稿文件夹：%s" % (folder or ""),
-        "核验口径：归档操作流水（auditlog.jsonl）记录的 new 哈希 vs 附件夹内实际文件哈希",
+        "核验口径：归档操作流水（auditlog.jsonl）记录的 new hash vs 附件夹内实际文件hash",
         "汇总：共 %d 项；不一致 %d / 缺失 %d / 一致 %d / 其他 %d" % (
             len(rows), counts.get("不一致", 0), counts.get("缺失", 0),
             counts.get("一致", 0),
@@ -1809,11 +1987,13 @@ def rf_verify_report_text(folder, rows, when=None):
             lines.append("  " + advice)
         lines.extend([
             "  归档版本：%s" % (("v%s" % row["ver"]) if row["ver"] not in ("", None) else "未记录"),
-            "  记录哈希（流水 new）：%s" % (row["recorded"] or "（空）"),
-            "  实际哈希（附件文件）：%s" % (row["actual"] or "（空）"),
+            "  归档人（写入该版本）：%s" % row["actor"],
+            "  记录hash（流水 new）：%s" % (row["recorded"] or "（空）"),
+            "  实际hash（附件文件）：%s" % (row["actual"] or "（空）"),
             "  文件路径：%s" % (row["path"] or "（附件夹未找到）"),
-            "  流水时间：%s" % row["at"].replace("T", " "),
-            "  底稿位置：%s" % (row["cell"] or "（未记录）"),
+            "  版本登记时间：%s" % row["at"].replace("T", " "),
+            "  最后流水时间：%s" % (row.get("last_at") or "（无）").replace("T", " "),
+            "  超链接所在位置：%s" % (row["cell"] or "（未记录）"),
             "  源文件：%s" % (row["src"] or "（未记录）"),
             "  写入工具：%s" % (row["tool"] or "（未标注）"),
             "",
@@ -1831,6 +2011,128 @@ def rf_compare_versions(a, b):
     """1 表示 a 更新，-1 更旧，0 相同。"""
     ta, tb = rf_version_tuple(a), rf_version_tuple(b)
     return (ta > tb) - (ta < tb)
+
+
+# ---------- 单实例与版本仲裁 ----------
+_RF_EXE_RE = re.compile(r"^Re-Filing.*\.exe$", re.I)
+_RF_EXE_VERSION_RE = re.compile(r"[_-]v?(\d+)\.(\d+)\.(\d+)", re.I)
+_RF_MUTEX_NAME = "Local\\Re-Filing_SingleInstance"
+_rf_mutex = None
+
+
+def rf_exe_version(path):
+    m = _RF_EXE_VERSION_RE.search(os.path.basename(str(path)))
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def rf_iter_app_processes():
+    """枚举运行中的 Re-Filing*.exe，yield (pid, exe_path)。"""
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID = ctypes.c_void_p(-1).value
+
+    class PROCENTRY(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    k32 = ctypes.windll.kernel32
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID:
+        return
+    try:
+        entry = PROCENTRY()
+        entry.dwSize = ctypes.sizeof(PROCENTRY)
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            name = str(entry.szExeFile).split("\x00", 1)[0]
+            pid = int(entry.th32ProcessID)
+            if name and _RF_EXE_RE.match(name):
+                h = k32.OpenProcess(0x1000, False, pid)
+                if h:
+                    try:
+                        size = wintypes.DWORD(1024)
+                        buf = ctypes.create_unicode_buffer(1024)
+                        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                            yield pid, buf.value
+                    finally:
+                        k32.CloseHandle(h)
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+
+
+def rf_running_versions():
+    """返回 [(pid, exe_path, 版本元组或None)]，排除自身与父进程。"""
+    me, parent = os.getpid(), os.getppid()
+    return [(pid, path, rf_exe_version(path))
+            for pid, path in rf_iter_app_processes()
+            if pid != me and pid != parent]
+
+
+def rf_terminate_pids(pids):
+    killed = 0
+    k32 = ctypes.windll.kernel32
+    for pid in pids:
+        h = k32.OpenProcess(0x0001, False, pid)
+        if not h:
+            continue
+        try:
+            if k32.TerminateProcess(h, 0):
+                killed += 1
+        finally:
+            k32.CloseHandle(h)
+    if killed:
+        time.sleep(0.5)
+    return killed
+
+
+def rf_take_over_older():
+    """更高或版本未知的实例在运行则让位；只有低版本在运行则结束并接管。"""
+    my = rf_version_tuple(VERSION)
+    others = rf_running_versions()
+    if any(ver is None or ver >= my for _pid, _path, ver in others):
+        return None
+    lower = [(pid, path) for pid, path, ver in others if ver is not None and ver < my]
+    if not lower:
+        return None
+    killed = rf_terminate_pids([pid for pid, _ in lower])
+    return "已接管低版本实例：结束 %d 个进程" % killed
+
+
+def rf_acquire_single_instance():
+    """返回是否首个实例；非首个实例不报错。"""
+    global _rf_mutex
+    k32 = ctypes.windll.kernel32
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.GetLastError.restype = wintypes.DWORD
+    mutex = k32.CreateMutexW(None, False, _RF_MUTEX_NAME)
+    if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        return False
+    _rf_mutex = mutex
+    return True
+
+
+def rf_app_lock():
+    """启动仲裁：让位更高版本、接管低版本，再做单实例排他。"""
+    if sys.platform != "win32":
+        return True, ""
+    try:
+        takeover = rf_take_over_older()
+    except Exception:
+        takeover = None
+    if not rf_acquire_single_instance():
+        return False, "已有实例在运行，本次不启动。"
+    return True, takeover or ""
 
 
 def rf_validate_manifest(m):
@@ -2067,25 +2369,47 @@ def rf_backup_files(doc_paths, history_dir, manifest, root=None):
 
 
 def rf_copy_files(plan):
+    """附件先写临时文件、hash 核对后再落最终名。
+    已存在同名文件：同内容跳过（幂等），异内容拒绝覆盖并抛错。"""
     copied = []
     for item in plan:
         if not item:
             continue
         src, dst, _arch, is_dir = item
-        if os.path.exists(dst):
-            continue
+        _rf_trace("COPY", f=os.path.basename(src), t=os.path.basename(dst))
         if is_dir:
+            if os.path.exists(dst):
+                continue
             shutil.copytree(src, dst)
-        else:
-            shutil.copy2(src, dst)
+            copied.append(dst)
+            continue
+        want = rf_sha256(src)
+        if os.path.exists(dst):
+            have = rf_sha256(dst) if os.path.isfile(dst) else ""
+            if have and have == want:
+                continue
+            raise IOError("归档目标已存在且内容不同，拒绝覆盖：%s" % dst)
+        tmp = dst + ".rf_copy_tmp"
+        shutil.copy2(src, tmp)
+        if rf_sha256(tmp) != want:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise IOError("附件副本 hash 核对失败：%s" % dst)
+        rf_replace_with_retry(tmp, dst)
         copied.append(dst)
     return copied
 
 
-def rf_rewrite_rels(txt, changes):
+def rf_rewrite_rels(txt, changes, part=None):
+    """按 (rels_part, rid) 精确替换 Target；part 给定后只应用该部件的条目，
+    多 sheet 各自独立的 rId1 不串写。"""
     def repl(m):
         tag = m.group(0)
         for (rels_part, rid), newt in changes.items():
+            if part is not None and rels_part != part:
+                continue
             if re.search(r'\bId=["\']%s["\']' % re.escape(rid), tag):
                 esc = xml_escape(newt)
                 return re.sub(r'\bTarget=["\'][^"\']*["\']', 'Target="%s"' % esc, tag, count=1)
@@ -2151,6 +2475,7 @@ def rf_rewrite_docs(doc_rows, plan_by_file, attach_dir, update_display=True):
     log = []
     for fname, rows in doc_rows.items():
         path = rows["path"]
+        _rf_trace("REWRITE_DOC", f=fname)
         if not zipfile.is_zipfile(path):
             continue
         changes = {}
@@ -2194,11 +2519,12 @@ def rf_rewrite_docs(doc_rows, plan_by_file, attach_dir, update_display=True):
             if not (is_rels or name in formula_by_part or name in display_by_part):
                 out[name] = raw
                 continue
+            _rf_trace("REWRITE_PART", f=fname, p=name)
             txt = raw.decode("utf-8")
             if name in display_by_part:
                 txt = rf_rewrite_display(txt, display_by_part[name])
             if is_rels:
-                txt = rf_rewrite_rels(txt, changes)
+                txt = rf_rewrite_rels(txt, changes, part=name)
             if name in formula_by_part:
                 for old, new, whole, new_whole in formula_by_part[name]:
                     if whole and new_whole:
@@ -2218,6 +2544,7 @@ def rf_rewrite_docs(doc_rows, plan_by_file, attach_dir, update_display=True):
 def rf_verify(doc_rows, plan_by_file, attach_dir):
     problems = []
     for fname, rows in doc_rows.items():
+        _rf_trace("VERIFY_DOC", f=fname)
         plan = plan_by_file.get(fname, [])
         active = [item for item in plan if item]
         if not active:
@@ -2283,10 +2610,10 @@ def rf_same_source(a, b):
     db = str(b.get("ledger_hash") or b.get("hash") or "").casefold()
     if da and db and da != db:
         return False
-    # 哈希相同即内容相同，无论文件名、目录是否一致，都按同一份处理。
+    # hash相同即内容相同，无论文件名、目录是否一致，都按同一份处理。
     if da and db:
         return True
-    # 哈希不足（至少一边为空）时，两边都指向外部源文件却在不同目录，
+    # hash不足（至少一边为空）时，两边都指向外部源文件却在不同目录，
     # 同名也不是同源（甲公司/乙公司各一份明细账.xlsx）；归档行的源键落在
     # 附件副本上，与源文件目录天然不同但确实同源，故排除。
     if ka and kb and a.get("state") != "archived" and b.get("state") != "archived":
@@ -2465,11 +2792,15 @@ def rf_collect(folder, scan_result, picked_rows):
                                  "final": row.get("final", "") or item[2],
                                  "sheets": sheet_map})
 
+    _rf_trace("COLLECT_STEP", s="rf_backup_files")
     rf_backup_files([d["path"] for d in doc_rows.values()], history, manifest, folder)
+    _rf_trace("COLLECT_STEP", s="rf_copy_files")
     copied = 0
     for fname in doc_rows:
         copied += len(rf_copy_files(plan_by_file[fname]))
+    _rf_trace("COLLECT_STEP", s="rf_rewrite_docs")
     log = rf_rewrite_docs(doc_rows, plan_by_file, attach)
+    _rf_trace("COLLECT_STEP", s="rf_verify")
     problems = rf_verify(doc_rows, plan_by_file, attach)
     updates = {}
     for fname, plan in plan_by_file.items():
@@ -3120,9 +3451,11 @@ def rf_recover_broken_rows(folder, data, extra_roots=None, idx=None):
             fname, rows = item.get("file", ""), item.get("rows", [])
         else:
             fname, rows = item
+        _rf_trace("RECOVER_DOC", f=fname)
         for row in rows:
             if row.get("state") != "broken":
                 continue
+            _rf_trace("RECOVER_ROW", f=fname, c=row.get("cell", ""), a=row.get("attach", ""))
             result = rf_try_recover_row(folder, row, search)
             if result == "renamed":
                 recovered += 1
@@ -3147,6 +3480,8 @@ def rf_ledger_check(folder, idx=None, extra_roots=None):
                      detail="", target="", reason="")
         path = rf_resolve_path(it.get("path", ""))
         key = it.get("key", "")
+        _rf_trace("LEDGER_CHK", n="%d/%d" % (i, len(items)),
+                  f=os.path.basename(path) or it.get("arch", ""))
         old_hash = it.get("hash", "")
         is_dir = it.get("kind") == "dir"
         if path and os.path.exists(path):
@@ -3227,10 +3562,12 @@ def rf_ledger_sync(folder, idx=None, extra_roots=None):
     by_key = {it.get("key"): it for it in ledger["items"]}
     applied = []
     now = time.strftime("%Y-%m-%dT%H:%M:%S")
-    for ch in changes:
+    for i, ch in enumerate(changes, 1):
         it = by_key.get(ch["key"])
         if it is None:
             continue
+        _rf_trace("SYNC", n="%d/%d" % (i, len(changes)), k=ch.get("kind", ""),
+                  f=os.path.basename(ch.get("path", "")))
         kind = ch["kind"]
         cells = "、".join(it.get("refs", [])) or "—"
         if kind == "replaced":
@@ -3427,6 +3764,7 @@ def rf_rename_archived(folder, rename_rows):
     touched = {}  # doc_path -> [(row, new_name)]，含自动纳入的同源行
     for doc_path, info in docs.items():
         fname = info["fname"]
+        _rf_trace("RENAME_SCAN_DOC", f=fname)
         # 全量扫描：凡指向本次旧附件的已归档行都一起改（同源多处不必逐个勾选）
         scan = [r for r in rf_scan_one(doc_path, folder) if r.get("state") == "archived"]
         full_rows = []
@@ -3446,9 +3784,7 @@ def rf_rename_archived(folder, rename_rows):
         plan_by_file[fname] = plan
         touched[doc_path] = hits
 
-    rewritten = rf_rewrite_docs(doc_rows, plan_by_file, attach_dir, update_display=False)
-
-    # 物理附件重命名 + 台账 arch 同步，同一旧附件只处理一次
+    # 先物理改名、后改底稿：只有改文件名可能失败，底稿改写放在后面就不会留半改状态。
     ledger = rf_ledger_load(folder)
     done = {}
     renamed = []
@@ -3460,20 +3796,61 @@ def rf_rename_archived(folder, rename_rows):
             old_attach = os.path.basename(str(row.get("attach") or ""))
             cells_by_old.setdefault(old_attach, []).append((fname, row, new_name))
 
+    # 预检所有目标，任一个已存在就整体拒绝，底稿一个字节都不动。
     for old_attach, refs in cells_by_old.items():
         new_name = refs[0][2]
         old_path = os.path.join(attach_dir, old_attach)
         new_path = os.path.join(attach_dir, new_name)
-        if old_attach not in done:
+        if os.path.normcase(old_path) != os.path.normcase(new_path) and os.path.exists(new_path):
+            raise IOError("改名目标已存在，拒绝覆盖：%s" % new_path)
+
+    # 逐个改名；中途出错把已改的改回去（纯文件名逆转，不涉及备份）。
+    try:
+        for old_attach, refs in cells_by_old.items():
+            new_name = refs[0][2]
+            old_path = os.path.join(attach_dir, old_attach)
+            new_path = os.path.join(attach_dir, new_name)
+            if os.path.normcase(old_path) == os.path.normcase(new_path) or not os.path.isfile(old_path):
+                continue
+            _rf_trace("RENAME_FILE", f=old_attach, t=new_name)
+            os.replace(old_path, new_path)
+            renamed.append((old_attach, new_name))
             done[old_attach] = new_name
-            if os.path.isfile(old_path) and os.path.normcase(old_path) != os.path.normcase(new_path):
-                if not os.path.exists(new_path):
-                    try:
-                        os.replace(old_path, new_path)
-                        renamed.append((old_attach, new_name))
-                    except OSError:
-                        pass
-        # 台账：按旧 arch 找条目，改 arch；docs.cells 同步
+    except Exception:
+        for old_attach, new_name in reversed(renamed):
+            try:
+                os.replace(os.path.join(attach_dir, new_name),
+                           os.path.join(attach_dir, old_attach))
+            except OSError:
+                pass
+        raise
+
+    # 物理改名成功后才改底稿指向（这一步按现有实现不会失败）。
+    rewritten = rf_rewrite_docs(doc_rows, plan_by_file, attach_dir, update_display=False)
+
+    # 改后复读校验：新名副本真实存在、各底稿 .rels 不再指向旧名。
+    vfails = []
+    for old_attach, new_name in done.items():
+        if not os.path.isfile(os.path.join(attach_dir, new_name)):
+            vfails.append("改名后副本缺失：%s" % new_name)
+    for fname, d in doc_rows.items():
+        _rf_trace("RENAME_VERIFY_DOC", f=fname)
+        try:
+            with zipfile.ZipFile(d["path"]) as z:
+                blob = b"".join(z.read(n) for n in z.namelist() if n.endswith(".rels"))
+        except Exception as exc:
+            vfails.append("底稿复读失败 %s：%s" % (fname, exc))
+            continue
+        text = blob.decode("utf-8", "ignore")
+        for old_attach in done:
+            if old_attach in text:
+                vfails.append("%s 仍指向旧名 %s" % (fname, old_attach))
+    if vfails:
+        raise IOError("改名完成校验未通过：" + "；".join(vfails))
+
+    # 台账：按旧 arch 找条目，改 arch；docs.cells 同步
+    for old_attach, refs in cells_by_old.items():
+        new_name = refs[0][2]
         it = rf_ledger_find_by_arch(folder, old_attach, refs[0][0], ledger)
         if it is not None:
             if first_ledger is None:
@@ -3580,9 +3957,6 @@ class RefilingApp:
 
         self.folder_var = tk.StringVar()
         self.subdir_var = tk.BooleanVar(value=True)
-        self.skip_web_var = tk.BooleanVar(value=True)
-        self.keep_tip_var = tk.BooleanVar(value=True)
-        self.link_type_var = tk.StringVar(value="全部文件链接")
         self.file_type_choices = ("docx", "xlsx", "pptx", "xlsm")
         self.file_type_on = {name: True for name in self.file_type_choices}
 
@@ -3995,6 +4369,7 @@ class RefilingApp:
         return holder
 
     def _round_button(self, parent, text, command, kind="outline", bold=False):
+        command = _rf_wrap_click(text, command)
         f = self._btn_font(bold)
         cv = tk.Canvas(parent, height=self.BTN_H, bg=parent.cget("bg"),
                        highlightthickness=0, bd=0, cursor="hand2")
@@ -4095,8 +4470,9 @@ class RefilingApp:
         self.readme_btn.pack(side="right", padx=2, pady=5)
         self.update_btn = self._outline_btn(bar, "检查更新", self.check_for_update)
         self.update_btn.pack(side="right", padx=2, pady=5)
-        self.settings_btn = self._outline_btn(bar, "设置", self.on_settings)
-        self.settings_btn.pack(side="right", padx=(2, 8), pady=5)
+        self.feedback_btn = self._outline_btn(bar, "反馈问题", self.on_feedback)
+        self.feedback_btn.pack(side="right", padx=2, pady=5)
+        self._bind_tip(self.feedback_btn, "把运行记录复制到桌面，发给分发者可定位闪退等问题。")
         self.about_badge = self._make_badge(bar, "i", self.on_about)
         self.about_badge.pack(side="right", padx=(2, 6), pady=5)
         tk.Frame(self.root, bg=self.LINE, height=1).pack(fill="x", side="top")
@@ -4143,26 +4519,18 @@ class RefilingApp:
 
         self._make_check(bar, "显示子目录底稿（范围外）", self.subdir_var).pack(
             side="left", padx=(10, 10), pady=4)
-        self._make_check(bar, "跳过网页/邮件链接", self.skip_web_var).pack(side="left")
-        self._make_check(bar, "保留屏幕提示", self.keep_tip_var).pack(
-            side="left", padx=(10, 8))
 
     def _build_filter_bar(self):
         bar = tk.Frame(self.body, bg=self.PANEL)
         bar.grid(row=1, column=0, sticky="ew")
-        self._label(bar, "链接类型").pack(side="left", padx=(10, 4), pady=6)
-        ttk.Combobox(bar, textvariable=self.link_type_var, style="LC.TCombobox",
-                     state="readonly", width=10,
-                     values=("全部文件链接", "仅外部附件", "仅文件夹链接",
-                             "仅单元格链接", "仅断链")).pack(side="left")
-        self._build_file_type_button(bar).pack(side="left", padx=(10, 0))
+        self._build_file_type_button(bar).pack(side="left", padx=(10, 0), pady=6)
         self._label(bar, "归集目录").pack(side="left", padx=(10, 4))
         self.archive_link = tk.Label(bar, anchor="w", bg=self.PANEL,
                                      fg=self.INFO_FG, font=(self.FONT, 9, "underline"),
                                      cursor="hand2")
         self.archive_link.bind("<Button-1>", lambda _e: self.open_archive_dir())
         self.archive_link.pack(side="left", padx=(0, 10))
-        tip_text = ("补充搜索位置 = 当前项目工作文件夹，用于找回被移动、或改名但内容未变的源文件；"
+        tip_text = ("补充搜索位置 = 当前项目工作文件夹，用于找回被移动或改名但内容未变的源文件；"
                     "范围越宽耗时越长，尽量填小；内容改了需手动重指。不选不影响运行。")
         pos_label = self._label(bar, "补充位置")
         pos_label.pack(side="left", padx=(4, 4))
@@ -4362,9 +4730,12 @@ class RefilingApp:
         if state == "archived":
             if str(row.get("status", "")).startswith("已归档 · 已改名"):
                 return row["status"]
-            return row.get("ledger_verdict") or "已在归集目录 · 不重复复制"
+            verdict = row.get("ledger_verdict") or "已在归集目录 · 不重复复制"
+            if verdict_pending(row):
+                return verdict.replace("待归集同步", "去链接清单里点「归集勾选」同步")
+            return verdict
         if state == "lan":
-            return "局域网 · 仅复制" if row.get("check") else "局域网 · 当前不可访问"
+            return "局域网 · 可归集" if row.get("check") else "局域网 · 当前不可访问"
         if state == "broken":
             if row.get("similar"):
                 return "断链 · 名称相近待校验：" + str(row.get("found") or "")
@@ -4381,7 +4752,7 @@ class RefilingApp:
         # 状态文字兜底：status 可能被台账比对等路径改写，这里按文字识别局域网，
         # 避免将来出现 state 未标 lan 但状态文字含「局域网」的行时无法表述。
         if "局域网" in row["status"]:
-            return "局域网 · 仅复制"
+            return "局域网 · 可归集"
         if row.get("picked"):
             return "附件名改为「%s」" % final
         return "归集附件 → " + landed
@@ -4572,6 +4943,16 @@ class RefilingApp:
         os.startfile(target if os.path.isdir(target) else os.path.dirname(target))
         self.log("[跳转源文件] " + info["src"])
 
+    def _reveal_file(self, full):
+        """在资源管理器中定位候选文件。"""
+        try:
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(full)])
+            self.log("[定位候选] " + full)
+        except OSError:
+            folder = os.path.dirname(full)
+            if os.path.isdir(folder):
+                os.startfile(folder)
+
     def _detail_open_arc(self, info):
         if not info["arc_exists"]:
             rf_notice(self._detail_win, "附件副本不存在。", kind="info")
@@ -4665,8 +5046,8 @@ class RefilingApp:
                  bg=self.SURFACE, fg=self.INFO_FG, font=(self.FONT, 9, "bold"),
                  anchor="w").pack(fill="x", padx=10, pady=(6, 2))
         tk.Label(sec1, text="源文件夹取自台账登记，不可修改；双击可打开核对。要改指向请用方式二自选路径。\n"
-                            "未登记 hash：先按文件名找回源文件并现场补全 hash；"
-                            "找不到才降级为「文件名+大小」候选（标注未校验）",
+                            "已登记 hash：按 hash 比对，一致才算找回；同名但内容不同只标待校验。\n"
+                            "未登记 hash：按文件名或相近名列出候选，均标待校验，不自动改写。",
                  bg=self.SURFACE, fg=self.TXT_DIM,
                  font=self._note_font(), anchor="w", justify="left").pack(fill="x", padx=10)
         scope1_var = tk.StringVar(value=origin_dir)
@@ -4674,17 +5055,17 @@ class RefilingApp:
         r.pack(fill="x", padx=10, pady=2)
         tk.Label(r, text="源文件夹", bg=self.SURFACE, fg=self.TXT_DIM,
                  width=14, anchor="w", font=self._note_font()).pack(side="left")
-        scope_entry = ttk.Entry(r, textvariable=scope1_var, style="LC.TEntry",
-                                state="readonly")
-        scope_entry.pack(side="left", padx=6, fill="x", expand=True)
-
         def open_scope_dir(_e=None):
             p = scope1_var.get()
             if p and os.path.isdir(p):
                 os.startfile(p)
             return "break"
 
-        scope_entry.bind("<Double-Button-1>", open_scope_dir)
+        scope_label = tk.Label(r, textvariable=scope1_var, bg=self.SURFACE,
+                               fg=self.INFO_FG, anchor="w", cursor="hand2",
+                               font=self._note_font(), wraplength=520, justify="left")
+        scope_label.pack(side="left", padx=6, fill="x", expand=True)
+        scope_label.bind("<Double-Button-1>", open_scope_dir)
 
         # 记住的额外搜索位置：用户主动保存才写台账，修复界面与扫描共用
         self._repair_extra_roots = rf_extra_roots_load(scan_root) if scan_root else []
@@ -4692,13 +5073,14 @@ class RefilingApp:
         er.pack(fill="x", padx=10, pady=(2, 2))
         tk.Label(er, text="补充搜索位置", bg=self.SURFACE, fg=self.TXT_DIM,
                  font=(self.FONT, 9, "bold"), anchor="w").pack(fill="x")
-        tk.Label(er, text="移动、或改名+移动但内容未变的文件可在这里找回；"
+        tk.Label(er, text="选你实际的项目工作文件夹：从这里移走或改名但内容未变的文件"
+                         "（已登记 hash）可在这里找回；未登记 hash 只能列候选待核对。"
                          "范围越宽耗时越长，内容改了请用手动指定。",
                  bg=self.SURFACE, fg=self.TXT_DIM, font=self._note_font(),
                  anchor="w", justify="left", wraplength=608).pack(fill="x", pady=(2, 0))
         er_btn = tk.Frame(er, bg=self.SURFACE)
         er_btn.pack(fill="x", pady=(4, 0))
-        er_var = tk.StringVar(value=(self._repair_extra_roots or ["（未指定 · 在主界面设置项目工作文件夹）"])[0])
+        er_var = tk.StringVar(value=(self._repair_extra_roots or ["（未指定 · 请选择你实际的项目工作文件夹）"])[0])
         tk.Label(er_btn, textvariable=er_var, bg=self.SURFACE, fg=self.TXT,
                  font=self._note_font(), anchor="w", justify="left",
                  wraplength=500).pack(side="left", fill="x", expand=True)
@@ -4718,7 +5100,9 @@ class RefilingApp:
             er_var.set(saved[0] if saved else "（未指定）")
             self._refresh_extra_root_link()
             self.log("补充搜索位置改为：" + d +
-                     "（仅移动/改名且内容未变；范围越宽耗时越长）")
+                     "（自动刷新候选；仅移动/改名且内容未变；范围越宽耗时越长）")
+            self._repair_hash_search(res_tree, row, scope1_var.get(),
+                                     self._repair_extra_roots)
 
         self._outline_btn(er_btn, "更改", change_extra).pack(side="right", padx=(6, 0))
 
@@ -4735,11 +5119,9 @@ class RefilingApp:
         res_tree.tag_configure("uncheck", foreground=self.WARN_FG)
         res_tree.full_paths = {}
         res_tree.pack(fill="x", padx=10, pady=(2, 4))
-        self._accent_btn(
-            r2, "按 hash 搜索",
-            lambda: self._repair_hash_search(res_tree, row, scope1_var.get(),
-                                             self._repair_extra_roots)
-        ).pack(side="left")
+        tk.Label(r2, text="结果自动列出 · 添加/更改补充搜索位置后自动刷新 · 候选右键可定位",
+                 bg=self.SURFACE, fg=self.TXT_DIM,
+                 font=self._note_font()).pack(side="left")
 
         # 方式二：手动指定
         sec2 = tk.Frame(win, bg=self.SURFACE, highlightbackground="#D5D5D5",
@@ -4762,6 +5144,28 @@ class RefilingApp:
             if sel:
                 path_var.set(res_tree.full_paths.get(sel[0], ""))
         res_tree.bind("<<TreeviewSelect>>", on_pick)
+
+        def on_candidate_right_click(event):
+            iid = res_tree.identify_row(event.y)
+            full = res_tree.full_paths.get(iid) if iid else ""
+            if not full or not os.path.exists(full):
+                return
+            res_tree.selection_set(iid)
+            old = getattr(self, "_ctx_menu", None)
+            if old is not None:
+                old.destroy()
+            menu = tk.Menu(res_tree, tearoff=0, bg=self.SURFACE, fg=self.TXT,
+                           activebackground=self.ACCENT, activeforeground="#FFFFFF",
+                           font=(self.FONT, 9))
+            menu.add_command(label="在文件夹中定位",
+                             command=lambda: self._reveal_file(full))
+            self._ctx_menu = menu
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+
+        res_tree.bind("<Button-3>", on_candidate_right_click)
 
         foot = tk.Frame(win, bg=self.BG)
         foot.pack(fill="x", padx=16, pady=(4, 12))
@@ -4862,7 +5266,7 @@ class RefilingApp:
                 if digest and h == digest:
                     exact.append((source, full, "一致", "hit"))
                 elif name == want:
-                    exact.append((source, full, "同内容待校验" if digest else "同名候选", "uncheck"))
+                    exact.append((source, full, "同名·内容不同待校验" if digest else "同名候选", "uncheck"))
                 elif not digest and len(want_stem) >= 2 and len(stem) >= 2 and (
                         want_stem in stem or stem in want_stem):
                     similar.append((source, full, "名称相近 · 待校验", "uncheck"))
@@ -5190,6 +5594,7 @@ class RefilingApp:
             text=("\u25be  处理日志" if self.log_visible else "\u25b8  处理日志"))
 
     def log(self, message):
+        _rf_run_log(message, _skip=2, code_only=True)
         if not hasattr(self, "log_text"):
             self.log_notes.append(message)
             return
@@ -5616,12 +6021,15 @@ class RefilingApp:
         scan_sub = self.subdir_var.get()
 
         def worker():
+            _rf_trace("SCAN_WORKER_BEGIN", d=folder)
             try:
+                _rf_trace("SCAN_STEP", s="rf_scan_folder")
                 data = rf_scan_folder(folder, scan_sub)
                 _RF_SCAN["data"] = data
                 if cancel.is_set():
                     raise RFScanCancelled()
                 # D 规则：先找回一轮（候选 + 默认位置），再统计缺口
+                _rf_trace("SCAN_STEP", s="rf_recover_broken_rows")
                 rf_scan_tick(phase="在候选位置找回断链源文件", indeterminate=True,
                              reason="只查找，不改动任何文件")
                 recovered, similar, remaining = rf_recover_broken_rows(
@@ -5635,16 +6043,23 @@ class RefilingApp:
                                          for fn, r in remaining]
                 # 保留行对象引用供「手工指定后再搜一轮」使用
                 _RF_SCAN["remaining_rows"] = list(remaining)
+                _rf_trace("SCAN_STEP", s="rf_recovery_index")
                 _RF_SCAN["search_index"] = rf_recovery_index(
                     folder, _RF_SCAN.get("roots"))
+                _rf_trace("SCAN_STEP", s="rf_ledger_check")
                 _ledger, changes = rf_ledger_check(folder,
                                                    extra_roots=_RF_SCAN.get("roots"))
                 _RF_SCAN["changes"] = changes
+                _rf_trace("SCAN_WORKER_END")
             except RFScanCancelled:
+                _rf_trace("SCAN_WORKER_CANCEL")
                 _RF_SCAN["cancelled"] = True
             except Exception as exc:
+                _rf_record_crash("EXC scan worker", exc, exc.__traceback__)
+                _rf_trace("SCAN_WORKER_ERROR", e=str(exc))
                 _RF_SCAN["error"] = str(exc)
             finally:
+                _rf_trace("SCAN_WORKER_FINALLY")
                 _RF_SCAN["done"] = True
 
         start_bg(worker)
@@ -5676,7 +6091,7 @@ class RefilingApp:
         rf.pack(fill="x", padx=16, pady=(8, 0))
         tk.Label(rf, text="补充搜索位置", bg=self.SURFACE, fg=self.TXT,
                  font=(self.FONT, 10, "bold"), anchor="w").pack(fill="x")
-        tk.Label(rf, text="源文件被移动、或改名后内容未变时，在这个范围内找回；范围越宽耗时越长。内容改了找不到，需手动重指。",
+        tk.Label(rf, text="源文件被移动或改名后内容未变时，在这个范围内找回；范围越宽耗时越长。内容改了找不到，需手动重指。",
                  bg=self.SURFACE, fg=self.TXT_DIM, font=self._note_font(),
                  anchor="w", justify="left", wraplength=628).pack(fill="x", pady=(2, 0))
         rr = tk.Frame(rf, bg=self.SURFACE)
@@ -6145,19 +6560,60 @@ class RefilingApp:
             self.log("外部源文件检测：%s未发现源文件变更。" % (when + "时"))
             return
         parts = []
-        for kind, label in (("replaced", "内容已更新"), ("renamed", "源文件已改名"),
-                            ("moved", "源文件已移动"), ("missing", "源文件已删除")):
-            if counts.get(kind):
-                parts.append("· %s %d 项" % (label, counts[kind]))
+        details = []
+        try:
+            old_by_key = {it.get("key"): it for it in rf_ledger_load(folder)["items"]}
+        except Exception:
+            old_by_key = {}
+        for kind, label in (("moved", "源文件已移动"), ("renamed", "源文件已改名"),
+                            ("replaced", "内容已更新"), ("missing", "源文件已删除")):
+            rows = [ch for ch in changes if ch.get("kind") == kind]
+            if not rows:
+                continue
+            parts.append("· %s %d 项" % (label, len(rows)))
+            details.append("%s %d 项" % (label, len(rows)))
+            for ch in rows[:8]:
+                arch = os.path.basename(str(ch.get("arch") or "")) or "附件"
+                old = old_by_key.get(ch.get("key"), {})
+                if kind == "replaced":
+                    line = "  · %s：源文件内容已换，附件副本待同步" % arch
+                elif kind == "renamed":
+                    a = os.path.basename(str(old.get("path") or "")) or "原文件"
+                    b = os.path.basename(str(ch.get("path") or "")) or "新文件"
+                    line = "  · %s：%s → %s" % (arch, a, b)
+                elif kind == "moved":
+                    a = os.path.dirname(rf_resolve_path(str(old.get("path") or ""))) or "原文件夹"
+                    b = os.path.dirname(rf_resolve_path(str(ch.get("path") or ""))) or "新文件夹"
+                    line = "  · %s：%s → %s" % (arch, os.path.basename(a) or a,
+                                                os.path.basename(b) or b)
+                else:
+                    line = "  · %s：源文件未找到，附件副本保留" % arch
+                details.append(line)
+            if len(rows) > 8:
+                details.append("  · 等 %d 项" % (len(rows) - 8))
         suffix = ("以上变化仅做标记，未自动修改附件。" + "\n" +
                   "如需同步，请在清单中勾选后点击「归集勾选」。") if pending else \
                  "以上变化仅做标记，未自动修改附件。"
-        self.log("外部源文件检测：" + when + "时，共 %d 项变化。\n%s\n%s" %
-                 (sum(counts.values()), "\n".join(parts), suffix))
+        summary = "外部源文件检测：" + when + "时，共 %d 项变化。\n%s\n%s" % (
+            sum(counts.values()), "\n".join(parts), suffix)
+        self.log(summary)
+        rf_notice(self.root, "外部源文件检测\n扫描发现 %d 项变化：\n%s\n\n%s" % (
+            sum(counts.values()), "\n".join(details), suffix), kind="info")
 
     # ---------- 设置 / 归档人 / 归档历史 ----------
-    def on_settings(self):
-        rf_notice(self.root, "设置面板将在后续版本接入。", kind="info")
+    def on_feedback(self):
+        """把运行记录复制到桌面，便于发给分发者定位问题。"""
+        dest = os.path.join(os.path.expanduser("~"), "Desktop", "Re-Filing运行记录.log")
+        ok = False
+        if os.path.isfile(_RF_RUN_LOG):
+            try:
+                shutil.copy2(_RF_RUN_LOG, dest)
+                ok = True
+            except OSError:
+                ok = False
+        rf_notice(self.root,
+                  "运行记录已复制到桌面，请联系分发者。" if ok else
+                  "暂无运行记录，请联系分发者。", kind="info")
 
     def on_archivist(self):
         """设置归档人真实姓名；留空恢复为未指定，按钮回到「归档人」。"""
@@ -6258,20 +6714,21 @@ class RefilingApp:
 
             bar = tk.Frame(page, bg=self.SURFACE)
             bar.pack(fill="x", padx=8, pady=(8, 4))
-            self._label(bar, "流水记录哈希 vs 附件夹实际哈希；不一致即文件被改动。").pack(side="left")
+            self._label(bar, "流水记录hash vs 附件夹实际hash；不一致即文件被改动。").pack(side="left")
             state_var = tk.StringVar(value="核对中…")
             tk.Label(bar, textvariable=state_var, bg=self.SURFACE, fg=self.INFO_FG,
                      font=(self.FONT, 9)).pack(side="right")
 
             box = tk.Frame(page, bg=self.SURFACE)
             box.pack(fill="both", expand=True, padx=8, pady=(0, 4))
-            cols = ("arch", "status", "ver", "recorded", "actual", "at", "cell")
+            cols = ("arch", "status", "ver", "actor", "recorded", "actual", "at", "cell")
             tree = ttk.Treeview(box, columns=cols, show="headings", selectmode="browse",
                                 style="LC.Small.Treeview")
             for key, title, width in (("arch", "附件名", 180), ("status", "结果", 72),
-                                      ("ver", "版本", 48), ("recorded", "记录哈希", 148),
-                                      ("actual", "实际哈希", 148), ("at", "登记时间", 132),
-                                      ("cell", "底稿位置", 180)):
+                                      ("ver", "版本", 48), ("actor", "归档人", 110),
+                                      ("recorded", "记录hash", 148),
+                                      ("actual", "实际hash", 148), ("at", "登记时间", 132),
+                                      ("cell", "超链接所在位置", 180)):
                 tree.heading(key, text=title)
                 tree.column(key, width=width, anchor="w", stretch=(key in ("arch", "cell")))
             vsb = ttk.Scrollbar(box, orient="vertical", command=tree.yview)
@@ -6312,11 +6769,13 @@ class RefilingApp:
                         parts.append(advice)
                     parts.extend([
                         "归档版本：%s" % (("v%s" % row["ver"]) if row["ver"] not in ("", None) else "未记录"),
-                        "记录哈希（流水 new）：%s" % (row["recorded"] or "（空）"),
-                        "实际哈希（附件文件）：%s" % (row["actual"] or "（空）"),
+                        "归档人（写入该版本）：%s" % row["actor"],
+                        "记录hash（流水 new）：%s" % (row["recorded"] or "（空）"),
+                        "实际hash（附件文件）：%s" % (row["actual"] or "（空）"),
                         "文件路径：%s" % (row["path"] or "（附件夹未找到）"),
-                        "流水时间：%s" % row["at"].replace("T", " "),
-                        "底稿位置：%s" % (row["cell"] or "（未记录）"),
+                        "版本登记时间：%s" % row["at"].replace("T", " "),
+                        "最后流水时间：%s" % (row.get("last_at") or "（无）").replace("T", " "),
+                        "超链接所在位置：%s" % (row["cell"] or "（未记录）"),
                         "源文件：%s" % (row["src"] or "（未记录）"),
                         "写入工具：%s" % (row["tool"] or "（未标注）"),
                     ])
@@ -6368,7 +6827,8 @@ class RefilingApp:
                     tree.insert("", "end", iid=iid, tags=(tag,), values=(
                         row["arch"], row["status"],
                         ("v%s" % ver) if ver not in ("", None) else "",
-                        rf_mask_hash(row["recorded"]), rf_mask_hash(row["actual"]),
+                        row["actor"], rf_mask_hash(row["recorded"]),
+                        rf_mask_hash(row["actual"]),
                         row["at"].replace("T", " "), row["cell"]))
                 state_var.set("共 %d 项：不一致 %d / 缺失 %d / 一致 %d / 其他 %d" % (
                     len(rows), counts.get("不一致", 0), counts.get("缺失", 0),
@@ -6609,7 +7069,7 @@ class RefilingApp:
         lan = sum(1 for r in all_rows if r["state"] == "lan")
         tk.Label(info, text="匹配 %d 处 · 唯一源文件 %d 个" % (len(all_rows), unique),
                  bg=self.BG, fg=self.INFO_FG).pack(side="right", padx=(10, 10), pady=5)
-        tk.Label(info, text="局域网源文件 %d 处 · 仅复制" % lan,
+        tk.Label(info, text="局域网源文件 %d 处 · 可归集" % lan,
                  bg=self.BG, fg=self.WARN_FG).pack(side="right", pady=5)
         tk.Frame(win, bg=self.LINE, height=1).pack(fill="x", side="top")
 
@@ -7303,12 +7763,13 @@ class RefilingApp:
 
         bf = ttk.Frame(page)
         bf.pack(fill="x", pady=(10, 0))
-        ttk.Button(bf, text="直接关闭", width=12, command=direct_close).pack(side="right")
+        ttk.Button(bf, text="直接关闭", width=12,
+                   command=_rf_wrap_click("直接关闭", direct_close)).pack(side="right")
         ttk.Button(bf, text="我已关闭", width=10,
-                   command=lambda: finish(not any(rf_doc_locked(p) for p in locked))).pack(
-            side="right", padx=(0, 8))
+                   command=_rf_wrap_click("我已关闭", lambda: finish(
+                       not any(rf_doc_locked(p) for p in locked)))).pack(side="right", padx=(0, 8))
         ttk.Button(bf, text="取消", width=8,
-                   command=lambda: finish(False)).pack(side="right", padx=(0, 8))
+                   command=_rf_wrap_click("取消", lambda: finish(False))).pack(side="right", padx=(0, 8))
 
         deadline = time.monotonic() + 60
         timer = {"id": None}
@@ -7400,6 +7861,7 @@ class RefilingApp:
 
     def on_collect(self):
         checked = self._checked_rows()
+        _rf_trace("COLLECT_BEGIN", n=len(checked))
         if not checked:
             has_broken = any(r.get("state") in ("broken", "renamed")
                              for _fn, rows in self.scan_files for r in rows)
@@ -7456,6 +7918,7 @@ class RefilingApp:
         notes = []
         # 第一类：源文件有变动的已归档行——真正覆盖副本、写 history、更新台账
         if sync_rows:
+            _rf_trace("COLLECT_STEP", s="rf_ledger_sync", n=len(sync_rows))
             try:
                 _ledger, _changes, applied = rf_ledger_sync(
                     folder, extra_roots=rf_extra_roots_load(folder))
@@ -7471,6 +7934,7 @@ class RefilingApp:
                 return
         # 第二类：已归档行改名——底稿 target 改指向、附件副本重命名、台账与人话记录同步
         if rename_items:
+            _rf_trace("COLLECT_STEP", s="rf_rename_archived", n=len(rename_items))
             rename_docs = list(dict.fromkeys(it["doc_path"] for it in rename_items))
             if not self.ensure_docs_closed(rename_docs, "改名"):
                 return
@@ -7497,6 +7961,7 @@ class RefilingApp:
         # 第三类：普通归集行
         result = None
         if picked:
+            _rf_trace("COLLECT_STEP", s="rf_collect", n=len(picked))
             doc_paths = []
             for f in data:
                 if (f["file"], 0) in picked or any(k[0] == f["file"] for k in picked):
@@ -7574,6 +8039,15 @@ class RefilingApp:
 
 # ---------- 程序入口 ----------
 def main():
+    rf_install_crash_log()
+    _rf_run_write("\n===== SESSION %s v%s pid=%d =====\n" %
+                  (time.strftime("%Y-%m-%d %H:%M:%S"), VERSION, os.getpid()))
+    ok, reason = rf_app_lock()
+    if not ok:
+        root = tk.Tk()
+        root.withdraw()
+        rf_notice(root, reason, kind="warning")
+        return
     if Image is None:
         root = tk.Tk()
         root.withdraw()
@@ -7581,6 +8055,8 @@ def main():
         return
     root = tk.Tk()
     app = RefilingApp(root)
+    if reason:
+        app.log(reason)
     updated_from = rf_updated_from_arg()
     if updated_from:
         app.log("已由旧版 v%s 更新而来。" % updated_from)

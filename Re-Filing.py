@@ -23,7 +23,7 @@ try:
 except ImportError:
     Image = ImageDraw = ImageTk = None
 
-VERSION = "0.0.6"
+VERSION = "0.0.7"
 APP_NAME = "Re-Filing"
 
 
@@ -2236,6 +2236,7 @@ class RefilingApp:
             row["ledger_hash"] = ledger_item.get("hash", "")
             row["ledger_path"] = ledger_item.get("path", "")
         origin_path = row.get("ledger_path") or row.get("origin") or ""
+        origin_dir = os.path.dirname(origin_path) or scan_root
         origin_name = os.path.basename(origin_path) if origin_path else row.get("orig_attach", row["attach"])
         shown_hash = (row.get("ledger_hash") or row.get("hash") or "")
 
@@ -2246,7 +2247,7 @@ class RefilingApp:
         for k, v in (("源文件", origin_name),
                      ("链接显示文字", row["display"]),
                      ("登记 hash", hash_txt),
-                     ("源文件夹", os.path.dirname(origin_path) or scan_root)):
+                     ("源文件夹", origin_dir)):
             line = tk.Frame(info, bg=self.SURFACE)
             line.pack(fill="x", padx=10, pady=2)
             tk.Label(line, text=k, bg=self.SURFACE, fg=self.TXT_DIM, width=12,
@@ -2265,7 +2266,7 @@ class RefilingApp:
                             "找不到才降级为「文件名+大小」候选（标注未校验）",
                  bg=self.SURFACE, fg=self.TXT_DIM,
                  font=self._note_font(), anchor="w").pack(fill="x", padx=10)
-        for caption, default in (("源文件夹", os.path.dirname(origin_path) or scan_root),
+        for caption, default in (("源文件夹", origin_dir),
                                  ("附件文件夹", os.path.join(scan_root, ARCHIVE_DIR) if scan_root else "")):
             r = tk.Frame(sec1, bg=self.SURFACE)
             r.pack(fill="x", padx=10, pady=2)
@@ -2312,7 +2313,7 @@ class RefilingApp:
                                        else prefill) or "")
         ttk.Entry(r3, textvariable=path_var, style="LC.TEntry").pack(
             side="left", fill="x", expand=True)
-        self._outline_btn(r3, "浏览…", lambda: self._pick_file(path_var)).pack(
+        self._outline_btn(r3, "浏览…", lambda: self._pick_file(path_var, origin_dir)).pack(
             side="left", padx=6)
 
         def on_pick(_e):
@@ -2343,14 +2344,21 @@ class RefilingApp:
             self._repair_win = None
 
     def _pick_dir(self, var):
-        d = filedialog.askdirectory(title="选择搜索范围")
+        current = var.get().strip()
+        initial = current if os.path.isdir(current) else getattr(self, "_scan_folder", "")
+        d = filedialog.askdirectory(title="选择搜索范围", initialdir=initial)
         if d:
             var.set(d)
 
-    def _pick_file(self, var):
+    def _pick_file(self, var, initialdir=None):
         current = var.get().strip()
-        initial = os.path.dirname(current) if current and os.path.exists(current) else \
-                  getattr(self, "_scan_folder", "")
+        d = os.path.dirname(current) if current else ""
+        if d and os.path.isdir(d):
+            initial = d
+        elif initialdir and os.path.isdir(initialdir):
+            initial = initialdir
+        else:
+            initial = getattr(self, "_scan_folder", "")
         f = filedialog.askopenfilename(title="选择要重指的文件", initialdir=initial)
         if f:
             var.set(f)

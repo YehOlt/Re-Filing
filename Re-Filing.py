@@ -49,7 +49,7 @@ except ImportError:
     shell = shellcon = None
     COM_AVAILABLE = False
 
-VERSION = "0.3.4"
+VERSION = "0.3.5"
 APP_NAME = "Re-Filing"
 
 # 扫描进度：单例操作，用模块级快照跨后台线程与 UI 轮询传递。
@@ -289,14 +289,70 @@ LEGACY_READ_PROGID = {
 SKIP_DIRS = {"_history"}
 ARCHIVE_DIR = "附件"
 COLLECTIBLE = {"ok", "renamed", "lan", "folder"}
+LEGACY_READ_TIMEOUT = 20  # 单份老格式 COM 读取超时（秒），超时强杀本次进程
+
+
+def rf_office_exe_name(prog_id):
+    return "WINWORD.EXE" if prog_id == "Word.Application" else "EXCEL.EXE"
+
+
+def rf_office_pids(name):
+    """按进程名取当前 PID 集合（GBK 解码，避免中文系统输出报错）。"""
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq " + name, "/FO", "CSV", "/NH"],
+            capture_output=True, encoding="gbk", errors="ignore",
+            timeout=5).stdout or ""
+    except Exception:
+        return set()
+    pids = set()
+    for line in out.splitlines():
+        cols = [c.strip('" ') for c in line.split('","')]
+        if len(cols) >= 2 and cols[1].isdigit():
+            pids.add(int(cols[1]))
+    return pids
+
+
+def rf_kill_pids(pids):
+    """强杀指定 PID；只针对本次 DispatchEx 新起的进程。"""
+    for pid in pids:
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/F", "/T"],
+                           capture_output=True, timeout=5)
+        except Exception:
+            pass
+
+
+class _LegacyWatchdog(threading.Thread):
+    """看门狗：超时仍未读完，强杀本次 COM 进程，解除模态框造成的卡死。"""
+
+    def __init__(self, new_pids, done):
+        super().__init__(daemon=True)
+        self.new_pids = set(new_pids)
+        self.done = done
+
+    def run(self):
+        if self.done.wait(LEGACY_READ_TIMEOUT):
+            return
+        rf_kill_pids(self.new_pids)
+
+
 def rf_legacy_hyperlinks(path, prog_id):
     """只读打开老格式，返回超链接列表 [{cell, disp, raw}]；失败抛异常。"""
     pythoncom.CoInitialize()
     app = doc = None
     opened = False
     out = []
+    done = threading.Event()
+    watchdog = None
+    before_pids = rf_office_pids(rf_office_exe_name(prog_id))
     try:
         app = win32com.client.DispatchEx(prog_id)
+        # 只对本次新起的进程装看门狗，绝不动用户自己开的 Office
+        new_pids = rf_office_pids(rf_office_exe_name(prog_id)) - before_pids
+        if new_pids:
+            watchdog = _LegacyWatchdog(new_pids, done)
+            watchdog.start()
         for attr, val in (("Visible", False), ("DisplayAlerts", False)):
             try:
                 setattr(app, attr, val)
@@ -372,6 +428,7 @@ def rf_legacy_hyperlinks(path, prog_id):
                 out.append({"cell": "", "disp": disp, "raw": raw, "sheet": "正文"})
         return out
     finally:
+        done.set()  # 正常/异常结束都撤销看门狗，避免误杀
         try:
             if opened and doc is not None:
                 doc.Close(SaveChanges=False)
@@ -383,6 +440,13 @@ def rf_legacy_hyperlinks(path, prog_id):
         except Exception:
             pass
         pythoncom.CoUninitialize()
+        # Quit 可能因模态框失效；补一道：只清本次新起的进程
+        try:
+            leftover = rf_office_pids(rf_office_exe_name(prog_id)) - before_pids
+            if leftover:
+                rf_kill_pids(leftover)
+        except Exception:
+            pass
 
 
 def rf_scan_legacy(path, folder, idx):
@@ -1830,6 +1894,23 @@ def rf_is_broad_folder(path):
 def rf_broad_folder_message(path):
     return ("「%s」属于盘符根 / 系统目录 / 云盘同步根等大目录。\n\n"
             "请重新选择具体的底稿文件夹。" % path)
+
+
+def rf_is_archive_root(path):
+    """末级目录名为「附件」时，它是归集输出目录，不能当底稿根目录。"""
+    if not path:
+        return False
+    try:
+        base = os.path.basename(os.path.normpath(
+            os.path.abspath(os.path.expanduser(str(path))).rstrip("\\/")))
+    except Exception:
+        return False
+    return base == ARCHIVE_DIR
+
+
+def rf_archive_root_message(path):
+    return ("「%s」是归集目录（附件），里面放的是底稿副本，不能当底稿文件夹。\n\n"
+            "请选择归档后的「财报底稿」文件夹（通常是「附件」的上一级）。" % path)
 
 
 def rf_launch_verified_exe(path, updated_from=""):
@@ -4012,6 +4093,8 @@ class RefilingApp:
         self._summary_items = {}
         for fname, rows in self.scan_files:
             for row in rows:
+                if row.get("state") == "legacy":
+                    continue  # 老格式仅作只读查看提醒，不进处理结果表（不可归集）
                 iid = tree.insert(
                     "", "end",
                     values=("%s · %s" % (fname, row["src"]), row["display"],
@@ -4836,6 +4919,10 @@ class RefilingApp:
                 messagebox.showwarning(
                     APP_NAME, rf_broad_folder_message(path), parent=self.root)
                 continue
+            if rf_is_archive_root(path):
+                messagebox.showwarning(
+                    APP_NAME, rf_archive_root_message(path), parent=self.root)
+                continue
             self.apply_startup_folder(path)
             return
 
@@ -4845,6 +4932,10 @@ class RefilingApp:
         if rf_is_broad_folder(norm):
             messagebox.showwarning(
                 APP_NAME, rf_broad_folder_message(norm), parent=self.root)
+            return False
+        if rf_is_archive_root(norm):
+            messagebox.showwarning(
+                APP_NAME, rf_archive_root_message(norm), parent=self.root)
             return False
         self.folder_var.set(norm)
         self.guide_title.configure(text="已选择：" + self.folder_var.get(), fg=self.TXT)

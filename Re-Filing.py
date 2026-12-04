@@ -23,7 +23,7 @@ try:
 except ImportError:
     Image = ImageDraw = ImageTk = None
 
-VERSION = "0.0.8"
+VERSION = "0.0.9"
 APP_NAME = "Re-Filing"
 
 
@@ -311,14 +311,22 @@ def rf_hyperlinks_from_xml(txt):
         out.append({"rid": None, "disp": disp, "kind": "field",
                     "raw": m.group(1), "ref": rf_near_ref(txt, m.start()),
                     "disp_anchor": {"kind": "field", "raw": m.group(1)}})
-    for m in re.finditer(r'HYPERLINK\(\s*(.*?)\s*,\s*"([^"]*)"\s*\)', txt, re.I):
+    for m in re.finditer(r'HYPERLINK\(\s*([^<>]*?)\s*,\s*"([^"<>]*)"\s*\)', txt, re.I):
         expr, disp = m.group(1), m.group(2)
-        raw = "".join(re.findall(r'"([^"]*)"', expr))
+        raw = "".join(re.findall(r'"([^"<>]*)"', expr))
         if not raw:
             continue
         out.append({"rid": None, "disp": disp, "kind": "formula",
                     "raw": raw, "expr": expr, "ref": rf_near_ref(txt, m.start()),
                     "disp_anchor": {"kind": "formula", "whole": m.group(0)}})
+    for m in re.finditer(r'HYPERLINK\(\s*"([^"<>]*)"\s*\)', txt, re.I):
+        raw = m.group(1)
+        if not raw:
+            continue
+        out.append({"rid": None, "disp": "", "kind": "formula",
+                    "raw": raw, "expr": '"%s"' % raw,
+                    "ref": rf_near_ref(txt, m.start()),
+                    "disp_anchor": {"kind": "formula"}})
     return out
 
 

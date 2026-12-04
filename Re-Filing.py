@@ -49,7 +49,7 @@ except ImportError:
     shell = shellcon = None
     COM_AVAILABLE = False
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 APP_NAME = "Re-Filing"
 _RF_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
@@ -62,6 +62,8 @@ _RF_SCAN_PROGRESS = {"phase": "", "done": 0, "total": 0, "detail": "",
                      "target": "", "reason": "", "indeterminate": False}
 # 手工指定后的补充搜索：独立进度快照，复用后台线程 + after 轮询，不占扫描进度窗
 _RF_SUPP_PROGRESS = {"done": False, "msg": "", "files": 0, "hit": 0, "error": ""}
+# 老格式 COM 读取会话：停止检测时可即时强杀本次新起的 Office 进程
+_RF_LEGACY_STATE = {"pids": set(), "abort": None}
 
 
 class RFScanCancelled(Exception):
@@ -328,17 +330,25 @@ def rf_kill_pids(pids):
 
 
 class _LegacyWatchdog(threading.Thread):
-    """看门狗：超时仍未读完，强杀本次 COM 进程，解除模态框造成的卡死。"""
+    """看门狗：超时或用户点停止时强杀本次 COM 进程，解除模态框造成的卡死。"""
 
-    def __init__(self, new_pids, done):
+    def __init__(self, new_pids, done, aborted=None):
         super().__init__(daemon=True)
         self.new_pids = set(new_pids)
         self.done = done
+        self.aborted = aborted or threading.Event()
 
     def run(self):
-        if self.done.wait(LEGACY_READ_TIMEOUT):
-            return
-        rf_kill_pids(self.new_pids)
+        deadline = time.monotonic() + LEGACY_READ_TIMEOUT
+        while not self.done.is_set():
+            if self.aborted.is_set():
+                rf_kill_pids(self.new_pids)
+                return
+            if time.monotonic() >= deadline:
+                rf_kill_pids(self.new_pids)
+                return
+            self.aborted.wait(0.1)
+        # done 已置位：正常结束，交给调用方收尾，不误杀
 
 
 def rf_legacy_hyperlinks(path, prog_id):
@@ -348,14 +358,16 @@ def rf_legacy_hyperlinks(path, prog_id):
     opened = False
     out = []
     done = threading.Event()
+    aborted = threading.Event()
     watchdog = None
     before_pids = rf_office_pids(rf_office_exe_name(prog_id))
     try:
         app = win32com.client.DispatchEx(prog_id)
         # 只对本次新起的进程装看门狗，绝不动用户自己开的 Office
         new_pids = rf_office_pids(rf_office_exe_name(prog_id)) - before_pids
+        _RF_LEGACY_STATE.update({"pids": set(new_pids), "abort": aborted})
         if new_pids:
-            watchdog = _LegacyWatchdog(new_pids, done)
+            watchdog = _LegacyWatchdog(new_pids, done, aborted)
             watchdog.start()
         for attr, val in (("Visible", False), ("DisplayAlerts", False)):
             try:
@@ -433,6 +445,7 @@ def rf_legacy_hyperlinks(path, prog_id):
         return out
     finally:
         done.set()  # 正常/异常结束都撤销看门狗，避免误杀
+        _RF_LEGACY_STATE.update({"pids": set(), "abort": None})
         try:
             if opened and doc is not None:
                 doc.Close(SaveChanges=False)
@@ -4571,10 +4584,14 @@ class RefilingApp:
             return
         if stats is None:
             rows = [r for _f, rs in self.scan_files for r in rs]
+            similar_n = sum(1 for r in rows if r.get("similar"))
             stats = {
                 "match": len(rows),
                 "attach": len({r["attach"] for r in rows if r.get("check")}),
-                "broken": sum(1 for r in rows if r["state"] in ("broken", "renamed")),
+                # 断链与待校验互斥：待校验行 state 仍是 broken，从断链里扣除
+                "broken": sum(1 for r in rows if r["state"] in ("broken", "renamed")
+                              and not r.get("similar")),
+                "similar": similar_n,
                 "lan": sum(1 for r in rows if r["state"] == "lan"),
                 "done": sum(1 for r in rows if r["state"] == "archived"),
             }
@@ -4647,18 +4664,27 @@ class RefilingApp:
         tk.Label(sec1, text="方式一　按 hash 自动搜索（源文件夹）",
                  bg=self.SURFACE, fg=self.INFO_FG, font=(self.FONT, 9, "bold"),
                  anchor="w").pack(fill="x", padx=10, pady=(6, 2))
-        tk.Label(sec1, text="未登记 hash：先按文件名找回源文件并现场补全 hash；"
+        tk.Label(sec1, text="源文件夹取自台账登记，不可修改；双击可打开核对。要改指向请用方式二自选路径。\n"
+                            "未登记 hash：先按文件名找回源文件并现场补全 hash；"
                             "找不到才降级为「文件名+大小」候选（标注未校验）",
                  bg=self.SURFACE, fg=self.TXT_DIM,
-                 font=self._note_font(), anchor="w").pack(fill="x", padx=10)
+                 font=self._note_font(), anchor="w", justify="left").pack(fill="x", padx=10)
         scope1_var = tk.StringVar(value=origin_dir)
         r = tk.Frame(sec1, bg=self.SURFACE)
         r.pack(fill="x", padx=10, pady=2)
         tk.Label(r, text="源文件夹", bg=self.SURFACE, fg=self.TXT_DIM,
                  width=14, anchor="w", font=self._note_font()).pack(side="left")
-        ttk.Entry(r, textvariable=scope1_var, style="LC.TEntry").pack(
-            side="left", padx=6, fill="x", expand=True)
-        self._outline_btn(r, "浏览…", lambda v=scope1_var: self._pick_dir(v)).pack(side="left")
+        scope_entry = ttk.Entry(r, textvariable=scope1_var, style="LC.TEntry",
+                                state="readonly")
+        scope_entry.pack(side="left", padx=6, fill="x", expand=True)
+
+        def open_scope_dir(_e=None):
+            p = scope1_var.get()
+            if p and os.path.isdir(p):
+                os.startfile(p)
+            return "break"
+
+        scope_entry.bind("<Double-Button-1>", open_scope_dir)
 
         # 记住的额外搜索位置：用户主动保存才写台账，修复界面与扫描共用
         self._repair_extra_roots = rf_extra_roots_load(scan_root) if scan_root else []
@@ -5188,8 +5214,8 @@ class RefilingApp:
         self.stat_labels = {}
         for i, (key, label, fg) in enumerate((
                 ("match", "匹配", self.INFO_FG), ("attach", "源文件", self.INFO_FG),
-                ("broken", "断链", self.DANGER_FG), ("lan", "局域网", self.WARN_FG),
-                ("done", "已归集", self.OK_FG))):
+                ("broken", "断链", self.DANGER_FG), ("similar", "待校验", "#C2410C"),
+                ("lan", "局域网", self.WARN_FG), ("done", "已归集", self.OK_FG))):
             if i:
                 tk.Label(self.stats_frame, text="·", bg=self.BG, fg=self.TXT_DIM,
                          font=self._note_font()).pack(side="left", padx=3)
@@ -5372,13 +5398,29 @@ class RefilingApp:
         tk.Label(box, text="从台账或底稿链接中推测出以下疑似工作文件夹：",
                  bg=self.SURFACE, fg=self.TXT, font=(self.FONT, 10, "bold"),
                  anchor="w").pack(fill="x", padx=12, pady=(10, 4))
-        hint = ("这些位置从底稿链接与台账的源路径推测，用于找回断链附件，建议全勾；\n"
-                "不对或不全，点「手工指定」补充。\n"
-                "只用于本次搜索，不保存；范围越大越慢。") if multi else \
-               ("这些位置从底稿链接与台账的源路径推测，用于找回断链附件，建议保留；\n"
-                "不对或不全，点「手工指定」补充。")
-        tk.Label(box, text=hint, bg=self.SURFACE, fg=self.TXT_DIM, font=self._note_font(),
-                 anchor="w", justify="left").pack(fill="x", padx=12)
+        if multi:
+            segments = [
+                ("这些位置从底稿链接与台账的源路径推测，用于找回断链附件，", False),
+                ("建议全勾", True),
+                ("；\n不对或不全，点「手工指定」补充。\n只用于本次搜索，不保存；范围越大越慢。", False),
+            ]
+        else:
+            segments = [
+                ("这些位置从底稿链接与台账的源路径推测，用于找回断链附件，", False),
+                ("建议保留", True),
+                ("；\n不对或不全，点「手工指定」补充。", False),
+            ]
+        hint_box = tk.Text(box, height=3 if multi else 2, bg=self.SURFACE,
+                           fg=self.TXT_DIM, font=self._note_font(), relief="flat",
+                           bd=0, highlightthickness=0, wrap="word", padx=0, pady=0,
+                           cursor="arrow")
+        bold_font = self._note_font().copy()
+        bold_font.configure(weight="bold")
+        hint_box.tag_configure("strong", font=bold_font, foreground=self.TXT_DIM)
+        for text, strong in segments:
+            hint_box.insert("end", text, ("strong",) if strong else ())
+        hint_box.configure(state="disabled")
+        hint_box.pack(fill="x", padx=12)
         vvars = []
         if multi:
             for c in candidates:
@@ -5548,6 +5590,7 @@ class RefilingApp:
         if getattr(self, "_scanning", False):
             return
         self._scanning = True
+        self._scan_stopping = False
         self.log("底稿文件夹：" + folder)
         self._offer_work_folder_before_scan(folder)
         # 本次搜索根 = 自动候选（默认全勾，不写台账） + 台账手工那一个，去重
@@ -5727,9 +5770,16 @@ class RefilingApp:
         return True
 
     def _stop_scan(self):
+        if getattr(self, "_scan_stopping", False):
+            return
+        self._scan_stopping = True
         cancel = _RF_SCAN.get("cancel")
         if cancel is not None:
             cancel.set()
+        # 老格式 COM 可能正卡在模态框：立刻让看门狗强杀本次进程，不必等 20 秒
+        aborted = _RF_LEGACY_STATE.get("abort")
+        if aborted is not None:
+            aborted.set()
         # 扫描可能刚好在点击瞬间结束并销毁进度窗；控件已失效时只记录请求即可。
         try:
             btn = getattr(self, "_scan_stop_btn", None)
@@ -6010,6 +6060,7 @@ class RefilingApp:
         _RF_SCAN_PROGRESS.update({"phase": "", "done": 0, "total": 0, "detail": "",
                                   "target": "", "reason": "", "indeterminate": False})
         self._scanning = False
+        self._scan_stopping = False
         folder = state.get("folder", "")
         if state.get("error"):
             self.log("扫描失败：" + state["error"])

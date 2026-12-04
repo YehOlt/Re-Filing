@@ -36,7 +36,7 @@ try:
 except ImportError:
     comtypes = auto = None
 
-VERSION = "0.0.15"
+VERSION = "0.1.0"
 APP_NAME = "Re-Filing"
 
 # 发布页地址（工具栏「发布页」入口）。换仓库只改这一处。
@@ -399,6 +399,41 @@ def rf_rels_target_map(z):
     return mp
 
 
+def rf_sheet_name_map(z):
+    """从 xl/workbook.xml + rels 建立「工作表部件名 → 真实表名」映射。
+    例：sheet4 → 审定表。用于把 sheet4!AA9 显示成 审定表!AA9。"""
+    names = set(z.namelist())
+    if "xl/workbook.xml" not in names:
+        return {}
+    try:
+        wb = rf_part_text(z, "xl/workbook.xml", True)
+        rels_name = "xl/_rels/workbook.xml.rels"
+        rid_target = {}
+        if rels_name in names:
+            rels = rf_part_text(z, rels_name, True)
+            for m in re.finditer(r"<Relationship\b([^>]*?)/?>", rels):
+                attrs = m.group(1)
+                rid = re.search(r'Id=["\']([^"\']+)', attrs)
+                tgt = re.search(r'Target=["\']([^"\']+)', attrs)
+                typ = re.search(r'Type=["\']([^"\']+)', attrs)
+                if rid and tgt and (not typ or typ.group(1).rstrip("/").endswith("/worksheet")):
+                    rid_target[rid.group(1)] = tgt.group(1).lstrip("/")
+        out = {}
+        for m in re.finditer(r"<sheet\b([^>]*?)/?>", wb):
+            attrs = m.group(1)
+            name = re.search(r'name=["\']([^"\']+)', attrs)
+            rid = re.search(r'r:id=["\']([^"\']+)', attrs)
+            if not name:
+                continue
+            target = rid_target.get(rid.group(1), "") if rid else ""
+            part = os.path.basename(target)
+            if part.lower().endswith(".xml"):
+                out[os.path.splitext(part)[0]] = html.unescape(name.group(1))
+        return out
+    except Exception:
+        return {}
+
+
 def rf_near_ref(txt, pos):
     head = txt[max(0, pos - 320):pos]
     cells = re.findall(r'<c\b[^>]*\br="([A-Z]+\d+)"', head)
@@ -687,14 +722,36 @@ def rf_find_by_index(idx, name, digest=""):
     return candidates[0] if candidates else None
 
 
-def rf_location_label(path, part, ref, seq):
+def rf_sheet_name(sheet_map, part):
+    """把工作表部件名（sheet4）翻成真实表名（审定表）；查不到就回退部件名。"""
+    key = os.path.splitext(os.path.basename(part or ""))[0]
+    return (sheet_map or {}).get(key, key)
+
+
+def rf_location_label(path, part, ref, seq, sheet_map=None):
     ext = os.path.splitext(path)[1].lower()
     if ext in (".docx", ".docm"):
         return "正文" + ("!" + ref if ref else "")
     if ext in (".xlsx", ".xlsm"):
-        sheet = os.path.splitext(os.path.basename(part))[0]
+        sheet = rf_sheet_name(sheet_map, part)
         return sheet + ("!" + ref if ref else " · %d" % seq)
     return "第 %d 张" % seq
+
+
+def rf_cell_ref(fname, row):
+    """规范化的单元格位置：底稿!工作表!单元格；缺信息时退回 src 或 ref_key。"""
+    sheet = str(row.get("sheet") or "").strip()
+    cell = str(row.get("cell") or "").strip()
+    if sheet and cell:
+        return "%s!%s!%s" % (fname, sheet, cell)
+    if sheet:
+        return "%s!%s" % (fname, sheet)
+    return str(row.get("src") or row.get("ref_key") or "—")
+
+
+def rf_row_actionable(row):
+    """行是否开放勾选与命名：可归集行照旧，已归档行也开放（用于改归档名）。"""
+    return bool(row.get("check", False)) or row.get("state") == "archived"
 
 
 def rf_status_text(state):
@@ -784,6 +841,7 @@ def rf_scan_one(path, root_folder, index=None):
     baselines = idx["baselines"]
     with zipfile.ZipFile(path) as z:
         target_map = rf_rels_target_map(z)
+        sheet_map = rf_sheet_name_map(z)
         for part in z.namelist():
             if not part.endswith(".xml") or part.endswith(".rels"):
                 continue
@@ -842,8 +900,9 @@ def rf_scan_one(path, root_folder, index=None):
                         state = "renamed" if found else "broken"
                 check = state in COLLECTIBLE and (state != "lan" or bool(found))
                 rows.append(dict(
-                    src=rf_location_label(path, part, link.get("ref"), seq),
+                    src=rf_location_label(path, part, link.get("ref"), seq, sheet_map),
                     ref_key="%s#%d" % (os.path.basename(path), seq - 1),
+                    sheet=rf_sheet_name(sheet_map, part), cell=link.get("ref") or "",
                     display=link.get("disp") or attach, attach=attach, keep="—", custom="", final="—",
                     refs="1", status=status or rf_status_text(state), state=state,
                     target="附件\\" + attach if check else "—",
@@ -865,7 +924,7 @@ def rf_make_target(raw, dst, doc_dir):
     return rel
 
 
-def rf_new_paths(rows, attach_dir, rename_scope=False):
+def rf_new_paths(rows, attach_dir):
     seen = {}
     name_used = {}
     items = []
@@ -922,6 +981,42 @@ def rf_new_paths(rows, attach_dir, rename_scope=False):
 
 
 HISTORY_FILE = "源文件记录.jsonl"
+OPLOG_FILE = "RF操作记录.txt"
+
+
+def rf_op_header():
+    return ("Re-Filing 操作记录\n"
+            "============================================================\n"
+            "这份记录按时间顺序写清楚：程序对每个单元格做了什么、把它改成了什么。\n"
+            "给人看的，程序不读它，删掉也不影响扫描和归集。\n"
+            "给程序用的源文件状态在同目录的 RFsource_ledger.json。\n"
+            "单元格位置统一写成「工作表!单元格」，例如 审定表!AA9。\n"
+            "============================================================\n")
+
+
+def rf_op_log(folder, action, lines, when=None):
+    """追加一条人话操作记录。lines 为字符串列表，每行以两个全角空格缩进。
+    文件不存在时先写表头；只追加，不覆盖，不解析。程序从不读取本文件。"""
+    if not folder:
+        return
+    history = os.path.join(folder, ARCHIVE_DIR, "_history")
+    os.makedirs(history, exist_ok=True)
+    path = os.path.join(history, OPLOG_FILE)
+    stamp = when or time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        need_header = not os.path.exists(path) or os.path.getsize(path) == 0
+    except OSError:
+        need_header = True
+    with open(path, "a", encoding="utf-8") as f:
+        if need_header:
+            f.write(rf_op_header())
+        f.write("\n%s　%s\n" % (stamp, action))
+        for ln in lines:
+            f.write("　%s\n" % ln)
+
+
+def rf_mask_hash(digest, n=16):
+    return (str(digest)[:n] + "…") if digest else "（空）"
 
 
 def rf_history_append(history_dir, action, index, src, digest="", root=None):
@@ -1104,9 +1199,19 @@ def rf_backup_files(doc_paths, history_dir, manifest, root=None):
     for m in manifest:
         src = m.get("src", "")
         digest = rf_sha256(src) if os.path.isfile(src) else ""
-        rf_history_append(history_dir, "归集",
-                          "%s#%s" % (m.get("file", ""), m.get("idx", "")),
-                          src, digest, root)
+        index = "%s#%s" % (m.get("file", ""), m.get("idx", ""))
+        rf_history_append(history_dir, "归集", index, src, digest, root)
+        cell = m.get("cell_ref") or index
+        arch = m.get("arch") or os.path.basename(src)
+        disp = m.get("display") or arch
+        rf_op_log(root, "归集", [
+            "单元格：%s" % cell,
+            "改的是：新建附件副本（底稿显示名称和源文件都没动）",
+            "显示名称：%s（未改）" % disp,
+            "附件名称：（无）→ %s" % arch,
+            "源文件：%s" % rf_store_path(src),
+            "内容标记：%s" % rf_mask_hash(digest),
+        ])
 
 
 def rf_copy_files(plan):
@@ -1190,7 +1295,7 @@ def rf_rewrite_display(txt, items):
     return txt
 
 
-def rf_rewrite_docs(doc_rows, plan_by_file, attach_dir):
+def rf_rewrite_docs(doc_rows, plan_by_file, attach_dir, update_display=True):
     log = []
     for fname, rows in doc_rows.items():
         path = rows["path"]
@@ -1209,7 +1314,8 @@ def rf_rewrite_docs(doc_rows, plan_by_file, attach_dir):
             newt = rf_make_target(r.get("raw"), dst, doc_dir)
             if r.get("kind") in ("formula", "field") and not newt.lower().startswith("file:"):
                 newt = newt.replace("/", "\\")
-            new_name = arch if (not is_dir and arch != os.path.basename(src)) else ""
+            new_name = (arch if (not is_dir and arch != os.path.basename(src)) else "") \
+                if update_display else ""
             anchor = r.get("disp_anchor") or {}
             if r.get("kind") in ("formula", "field"):
                 old_expr = r.get("expr") if r.get("kind") == "formula" and r.get("expr") else r.get("raw")
@@ -1257,37 +1363,6 @@ def rf_rewrite_docs(doc_rows, plan_by_file, attach_dir):
     return log
 
 
-def rf_rename_sources(plan_by_file, rename_scope):
-    out = []
-    if not rename_scope:
-        return out
-    done = set()
-    for plans in plan_by_file.values():
-        for item in plans:
-            if not item:
-                continue
-            src, _dst, arch, is_dir = item
-            if is_dir:
-                continue
-            key = os.path.normcase(os.path.abspath(src))
-            if key in done:
-                continue
-            done.add(key)
-            base = os.path.basename(src)
-            if base == arch or not os.path.isfile(src):
-                continue
-            target = os.path.join(os.path.dirname(src), arch)
-            if os.path.exists(target):
-                out.append({"src": src, "dst": target, "result": "目标已存在，跳过"})
-                continue
-            try:
-                os.rename(src, target)
-                out.append({"src": src, "dst": target, "result": "已改名"})
-            except OSError as exc:
-                out.append({"src": src, "dst": target, "result": "改名失败：" + str(exc)})
-    return out
-
-
 def rf_verify(doc_rows, plan_by_file, attach_dir):
     problems = []
     for fname, rows in doc_rows.items():
@@ -1323,11 +1398,34 @@ def rf_repair_source_key(row):
     return os.path.normcase(str(raw)) if raw else ""
 
 
-def rf_repair_link(doc_path, row, new_path, root=None, siblings=None):
-    """重指源文件：复制进附件夹，底稿内所有同源链接一并改成指向副本。
+def rf_same_source(a, b):
+    """同源判定：路径键优先；路径写法不同时按归档名/显示名补判。"""
+    # 目标底稿(off)与文件夹(folder)不是源文件，任何情况下都不算同源
+    if a.get("state") in ("off", "folder") or b.get("state") in ("off", "folder"):
+        return False
+    ka, kb = rf_repair_source_key(a), rf_repair_source_key(b)
+    if ka and kb and ka == kb:
+        return True
+    na = os.path.basename(str(a.get("attach") or a.get("display") or "")).casefold()
+    nb = os.path.basename(str(b.get("attach") or b.get("display") or "")).casefold()
+    if not na or na != nb:
+        return False
+    da = str(a.get("ledger_hash") or a.get("hash") or "").casefold()
+    db = str(b.get("ledger_hash") or b.get("hash") or "").casefold()
+    if da and db and da != db:
+        return False
+    # 同源只看是否指向同一个源文件，与状态无关：可归集、断链、改名、已归档
+    # 都参与；否则第一条可归集时换源，断链的第五条会认不出来。
+    return True
 
-    siblings 为该底稿的全部扫描行；与 row 同源判定键相同的行（含 rels
-    与 HYPERLINK 公式两种形态）都会被重指。历史仍只记被修复的源文件。
+
+def rf_repair_link(doc_path, row, new_path, root=None, siblings=None,
+                   write_log=True, overwrite=False):
+    """重指源文件：复制进附件夹，指定链接改成指向副本。
+
+    siblings 中同源行默认一并重指；逐处确认时由调用方一次只传一行，并关闭
+    内部留痕，最后统一汇总写入。overwrite 用于强制重指：同名附件内容不同也
+    直接覆盖，不另起 _1 副本。外部源文件才写源记录，指向本项目附件夹时不留痕。
     """
     if not zipfile.is_zipfile(doc_path):
         raise ValueError("底稿不是有效的 Office 文件")
@@ -1339,9 +1437,19 @@ def rf_repair_link(doc_path, row, new_path, root=None, siblings=None):
     os.makedirs(attach, exist_ok=True)
     history = os.path.join(attach, "_history")
     digest = rf_sha256(new_path) if os.path.isfile(new_path) else ""
-    rf_history_append(history, "重指",
-                      row.get("ref_key") or row.get("src", "—"), new_path, digest, root)
-
+    internal = rf_in_archive(new_path, doc_dir)
+    if not internal and write_log:
+        rf_history_append(history, "重指",
+                          row.get("ref_key") or row.get("src", "—"), new_path, digest, root)
+    fname = os.path.basename(doc_path)
+    target_rows = []
+    if siblings:
+        for r in siblings:
+            if r is row or rf_same_source(r, row):
+                target_rows.append(r)
+    if not target_rows:
+        target_rows = [row]
+    cells = "、".join(rf_cell_ref(fname, r) for r in target_rows)
     is_dir = os.path.isdir(new_path)
     base = os.path.basename(new_path.rstrip("\\/")) or "未命名"
     wanted = row.get("custom") or base
@@ -1354,26 +1462,40 @@ def rf_repair_link(doc_path, row, new_path, root=None, siblings=None):
         dst = os.path.join(attach, arch)
         if not os.path.exists(dst):
             break
+        if overwrite:
+            break
         if not is_dir and os.path.isfile(dst) and rf_sha256(dst) == digest:
             break
         stem, ext = os.path.splitext(wanted)
         arch = ("%s_%d" % (stem, k)) if is_dir else ("%s_%d%s" % (stem, k, ext))
         k += 1
-    if not os.path.exists(dst):
+    same_path = (os.path.normcase(os.path.abspath(new_path)) ==
+                 os.path.normcase(os.path.abspath(dst)))
+    if not same_path and (overwrite or not os.path.exists(dst)):
         if is_dir:
+            if os.path.isdir(dst):
+                shutil.rmtree(dst)
             shutil.copytree(new_path, dst)
         else:
             shutil.copy2(new_path, dst)
 
-    # 收集同一底稿内所有指向该源文件的行，统一生成一个新 Target
-    target_rows = []
-    if siblings:
-        key = rf_repair_source_key(row)
-        for r in siblings:
-            if r is row or rf_repair_source_key(r) == key:
-                target_rows.append(r)
-    if not target_rows:
-        target_rows = [row]
+    old_src = row.get("origin") or row.get("local") or ""
+    old_hash = row.get("ledger_hash") or row.get("hash") or ""
+    old_attach = row.get("attach") or ""
+    arch_line = ("附件名称：%s（未改）" % old_attach
+                 if arch == old_attach else
+                 "附件名称：%s → %s" % (old_attach or "（无）", arch))
+    if write_log:
+        rf_op_log(doc_dir, "改选源文件", [
+            "单元格：%s" % cells,
+            "改的是：源文件（换了一个源头文件）",
+            "显示名称：%s（未改）" % (row.get("display") or ""),
+            arch_line,
+            "源文件：%s → %s" % (rf_store_path(old_src) or "（无）", rf_store_path(new_path)),
+            "内容标记：%s → %s" % (rf_mask_hash(old_hash), rf_mask_hash(digest)),
+        ])
+
+    # 同一底稿内同源行统一生成一个新 Target
     newt = rf_make_target(row.get("raw"), dst, doc_dir)
 
     rel_changes = {}
@@ -1414,11 +1536,11 @@ def rf_repair_link(doc_path, row, new_path, root=None, siblings=None):
         for n, b in out.items():
             z.writestr(n, b)
     os.replace(tmp, doc_path)
-    return {"history": history, "arch": arch, "dst": dst, "digest": digest,
-            "fixed": len(target_rows)}
+    return {"history": "—" if internal else history, "arch": arch, "dst": dst,
+            "digest": digest, "fixed": len(target_rows)}
 
 
-def rf_collect(folder, scan_result, picked_rows, rename_scope=False):
+def rf_collect(folder, scan_result, picked_rows):
     attach = os.path.join(folder, ARCHIVE_DIR)
     os.makedirs(attach, exist_ok=True)
     history = os.path.join(attach, "_history")
@@ -1442,17 +1564,27 @@ def rf_collect(folder, scan_result, picked_rows, rename_scope=False):
     plan_by_file = {}
     manifest = []
     for fname, d in doc_rows.items():
-        plan_by_file[fname] = rf_new_paths(d["rows"], attach, rename_scope)
+        plan_by_file[fname] = rf_new_paths(d["rows"], attach)
+        try:
+            with zipfile.ZipFile(d["path"]) as _z:
+                sheet_map = rf_sheet_name_map(_z)
+        except Exception:
+            sheet_map = {}
         for idx, item in enumerate(plan_by_file[fname]):
             if item:
-                manifest.append({"file": fname, "idx": idx, "src": item[0], "arch": item[2]})
+                row = d["rows"][idx] if idx < len(d["rows"]) else {}
+                manifest.append({"file": fname, "idx": idx, "src": item[0], "arch": item[2],
+                                 "cell_ref": rf_cell_ref(fname, row),
+                                 "sheet": row.get("sheet", ""), "cell": row.get("cell", ""),
+                                 "display": row.get("display", ""),
+                                 "final": row.get("final", "") or item[2],
+                                 "sheets": sheet_map})
 
     rf_backup_files([d["path"] for d in doc_rows.values()], history, manifest, folder)
     copied = 0
     for fname in doc_rows:
         copied += len(rf_copy_files(plan_by_file[fname]))
     log = rf_rewrite_docs(doc_rows, plan_by_file, attach)
-    renamed_sources = rf_rename_sources(plan_by_file, rename_scope)
     problems = rf_verify(doc_rows, plan_by_file, attach)
     updates = {}
     for fname, plan in plan_by_file.items():
@@ -1461,16 +1593,39 @@ def rf_collect(folder, scan_result, picked_rows, rename_scope=False):
                 updates[(fname, idx)] = {"arch": item[2], "status": "已归集 → " + item[2]}
     return {"attach": attach, "history": history, "manifest": manifest,
             "rewritten": log, "problems": problems, "copied": copied,
-            "selected": len(manifest), "renamed_sources": renamed_sources,
-            "updates": updates}
+            "selected": len(manifest), "updates": updates}
 
 
 # ---------- 源文件台账：登记 / 变更检测 / 覆盖同步 ----------
-LEDGER_FILE = "Re-Filing_源文件记录.json"
+LEDGER_FILE = "RFsource_ledger.json"
+OLD_LEDGER_FILE = "Re-Filing_源文件记录.json"
+LEDGER_SCHEMA = 2
+
+
+def rf_ledger_dir(folder):
+    return os.path.join(folder, ARCHIVE_DIR, "_history")
 
 
 def rf_ledger_path(folder):
-    return os.path.join(folder, ARCHIVE_DIR, LEDGER_FILE)
+    return os.path.join(rf_ledger_dir(folder), LEDGER_FILE)
+
+
+def rf_ledger_migrate(folder):
+    """把旧版 附件/Re-Filing_源文件记录.json 搬进 _history/RFsource_ledger.json。
+    旧 refs 为「底稿名#序号」，保留原样，扫描到真实单元格后再由 register 升级。"""
+    old = os.path.join(folder, ARCHIVE_DIR, OLD_LEDGER_FILE)
+    try:
+        with open(old, encoding="utf-8") as f:
+            data = json.load(f)
+        if not (isinstance(data, dict) and isinstance(data.get("items"), list)):
+            return None
+    except (OSError, ValueError):
+        return None
+    data["schema"] = LEDGER_SCHEMA
+    data.setdefault("docs", [])
+    data.setdefault("created", data.get("created", ""))
+    data["root"] = folder
+    return data
 
 
 def rf_ledger_load(folder):
@@ -1482,10 +1637,16 @@ def rf_ledger_load(folder):
                 p = it.get("path", "")
                 if p and "%" not in p:
                     it["path"] = rf_store_path(p)
+            data.setdefault("schema", LEDGER_SCHEMA)
+            data.setdefault("docs", [])
             return data
     except (OSError, ValueError):
         pass
-    return {"schema": 1, "created": "", "updated": "", "root": folder, "items": []}
+    migrated = rf_ledger_migrate(folder)
+    if migrated is not None:
+        return migrated
+    return {"schema": LEDGER_SCHEMA, "created": "", "updated": "", "root": folder,
+            "docs": [], "items": []}
 
 
 def rf_ledger_save(folder, ledger):
@@ -1495,6 +1656,8 @@ def rf_ledger_save(folder, ledger):
             it["path"] = rf_store_path(p)
     ledger["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     ledger["root"] = folder
+    ledger["schema"] = LEDGER_SCHEMA
+    ledger.setdefault("docs", [])
     if not ledger.get("created"):
         ledger["created"] = ledger["updated"]
     path = rf_ledger_path(folder)
@@ -1516,7 +1679,8 @@ def rf_ledger_find_by_arch(folder, attach, fname=None, ledger=None):
             hits.append(it)
     if len(hits) > 1 and fname:
         narrowed = [it for it in hits
-                    if any(str(ref).split("#")[0] == fname for ref in it.get("refs", []))]
+                    if any(str(ref).split("#")[0].split("!")[0] == fname
+                           for ref in it.get("refs", []))]
         if narrowed:
             hits = narrowed
     if not hits:
@@ -1526,42 +1690,164 @@ def rf_ledger_find_by_arch(folder, attach, fname=None, ledger=None):
     return (alive or hits)[-1]
 
 
-def rf_ledger_repoint(folder, old_attach, fname, new_path, arch=None):
+def rf_ledger_forget(folder, fname, row=None, arch=None, cell_ref=None):
+    """源文件位于本项目附件夹时，清掉该单元格的外部源登记。"""
+    ledger = rf_ledger_load(folder)
+    cell_ref = cell_ref or (rf_cell_ref(fname, row) if row else "")
+    arch = os.path.basename(str(arch or "").strip())
+    cleared = set()
+    for doc in ledger.get("docs", []):
+        if fname and doc.get("file") != fname:
+            continue
+        for c in doc.get("cells", []):
+            match = bool(cell_ref) and c.get("at") == cell_ref
+            if not match and arch:
+                match = os.path.basename(str(c.get("arch") or "")) == arch
+            if not match:
+                continue
+            if c.get("source"):
+                cleared.add(c["source"])
+            c["source"] = ""
+    if not cleared:
+        return False
+    live = {}
+    for doc in ledger.get("docs", []):
+        for c in doc.get("cells", []):
+            if c.get("source"):
+                live.setdefault(c["source"], []).append(c.get("at", ""))
+    for it in list(ledger.get("items", [])):
+        if it.get("key") not in cleared:
+            continue
+        it["refs"] = [r for r in it.get("refs", [])
+                      if r in live.get(it.get("key"), [])]
+        if not it.get("refs"):
+            ledger["items"].remove(it)
+    rf_ledger_save(folder, ledger)
+    return True
+
+
+def rf_ledger_repoint(folder, old_attach, fname, new_path, arch=None, row=None):
     """断链重指后同步台账：源路径与 hash 记外部源文件，arch 记附件副本名。
-    台账没有对应条目时按新源文件新建一条，保证后续编辑仍可检测。"""
+    台账没有对应条目时按新源文件新建一条；指向本项目附件夹时不记录。"""
+    if rf_in_archive(new_path, folder):
+        rf_ledger_forget(folder, fname, row=row,
+                         arch=arch or os.path.basename(new_path))
+        return False
     ledger = rf_ledger_load(folder)
     it = rf_ledger_find_by_arch(folder, old_attach, fname, ledger)
     digest, size, mtime = rf_file_sig(new_path)
     is_dir = os.path.isdir(new_path)
+    cell_ref = rf_cell_ref(fname, row) if row else ""
     if it is None:
         key = ("dir:" + os.path.normcase(os.path.abspath(new_path))) if is_dir else digest
         it = next((x for x in ledger["items"] if x.get("key") == key), None)
         if it is None:
             it = {"key": key, "recorded": time.strftime("%Y-%m-%dT%H:%M:%S"), "refs": []}
             ledger["items"].append(it)
-        ref = "%s#重指" % fname if fname else "重指"
+        ref = cell_ref or ("%s#重指" % fname if fname else "重指")
         if ref not in it.get("refs", []):
             it.setdefault("refs", []).append(ref)
+    elif cell_ref and cell_ref not in it.get("refs", []):
+        # 旧条目把「底稿名#序号」升级成规范位置
+        stale = [r for r in it.get("refs", [])
+                 if r.startswith(fname + "#") and "!" not in r]
+        for r in stale:
+            it["refs"].remove(r)
+        it.setdefault("refs", []).append(cell_ref)
     it.update(path=new_path, hash=digest, size=size, mtime=mtime,
               arch=arch or os.path.basename(new_path),
               synced=time.strftime("%Y-%m-%dT%H:%M:%S"), status="active",
               kind="dir" if is_dir else "file")
     if digest:
         it["key"] = digest
+    if cell_ref:
+        doc = next((d for d in ledger["docs"] if d.get("file") == fname), None)
+        if doc is None:
+            doc = {"file": fname, "sheets": {}, "cells": []}
+            ledger["docs"].append(doc)
+        cell = next((c for c in doc["cells"] if c.get("at") == cell_ref), None)
+        if cell is None:
+            cell = {"at": cell_ref, "kind": "rel", "source": "",
+                    "display": (row or {}).get("display", ""),
+                    "arch": arch or os.path.basename(new_path)}
+            doc["cells"].append(cell)
+        cell["source"] = it.get("key", "")
+        cell["arch"] = arch or os.path.basename(new_path)
     rf_ledger_save(folder, ledger)
     return True
 
 
-def rf_ledger_force_repoint(folder, fname, row, new_path):
-    """强制重指源文件：只改台账登记的外部源路径与 hash，不动底稿链接和附件副本。"""
+def rf_ledger_arch_in_use(folder, arch, skip_cell=""):
+    """判断归档名是否仍被台账引用，用于强制重指后安全删除旧附件。"""
+    want = os.path.basename(str(arch or "")).casefold()
+    if not want:
+        return False
+    ledger = rf_ledger_load(folder)
+    for it in ledger.get("items", []):
+        if os.path.basename(str(it.get("arch") or "")).casefold() == want and it.get("refs"):
+            return True
+    for doc in ledger.get("docs", []):
+        for cell in doc.get("cells", []):
+            at = str(cell.get("at") or "")
+            if at and at == skip_cell:
+                continue
+            if os.path.basename(str(cell.get("arch") or "")).casefold() == want:
+                return True
+    return False
+
+
+def rf_ledger_force_repoint(folder, fname, row, new_path, doc_path=None):
+    """外部重指：新外部文件复制进附件，底稿 target 指向新副本，台账记外部路径。"""
     old_attach = str(row.get("attach") or "").strip()
-    digest, size, mtime = rf_file_sig(new_path)
-    arch = os.path.basename(old_attach or new_path)
-    rf_ledger_repoint(folder, old_attach, fname, new_path, arch=arch)
-    history = os.path.join(folder, ARCHIVE_DIR, "_history")
-    index = row.get("ref_key") or row.get("src") or "—"
-    rf_history_append(history, "重指源文件", index, new_path, digest, folder)
-    return {"digest": digest, "size": size, "mtime": mtime, "arch": arch}
+    internal = rf_in_archive(new_path, folder)
+    old_item = rf_ledger_find_by_arch(folder, old_attach, fname)
+    old_path = rf_resolve_path(old_item.get("path", "")) if old_item else (row.get("origin") or "")
+    old_hash = old_item.get("hash", "") if old_item else ""
+    cell_ref = rf_cell_ref(fname, row)
+    attach_dir = os.path.join(folder, ARCHIVE_DIR)
+    if doc_path and os.path.isfile(doc_path):
+        link_row = dict(row)
+        link_row["custom"] = ""
+        info = rf_repair_link(doc_path, link_row, new_path, folder,
+                              siblings=[link_row], write_log=False, overwrite=True)
+        arch, dst, digest = info["arch"], info["dst"], info["digest"]
+        copied = True
+    else:
+        digest, size, mtime = rf_file_sig(new_path)
+        arch = os.path.basename(old_attach or new_path)
+        dst = os.path.join(attach_dir, arch)
+        copied = False
+        if not internal and arch and os.path.isfile(new_path):
+            os.makedirs(attach_dir, exist_ok=True)
+            if os.path.normcase(os.path.abspath(new_path)) != os.path.normcase(os.path.abspath(dst)):
+                shutil.copy2(new_path, dst)
+            copied = True
+    rf_ledger_repoint(folder, old_attach, fname, new_path, arch=arch, row=row)
+    deleted = ""
+    old_file = os.path.join(attach_dir, old_attach) if old_attach else ""
+    if (old_file and os.path.isfile(old_file) and
+            os.path.normcase(os.path.abspath(old_file)) != os.path.normcase(os.path.abspath(dst)) and
+            not rf_ledger_arch_in_use(folder, old_attach, skip_cell=cell_ref)):
+        try:
+            os.remove(old_file)
+            deleted = old_file
+        except OSError:
+            deleted = ""
+    if not internal:
+        history = os.path.join(attach_dir, "_history")
+        index = row.get("ref_key") or row.get("src") or "—"
+        rf_history_append(history, "重指源文件", index, new_path, digest, folder)
+    arch_text = "%s → %s" % (old_attach or "（无）", arch) if old_attach != arch else "%s（覆盖）" % arch
+    rf_op_log(folder, "重指源文件", [
+        "单元格：%s" % cell_ref,
+        "改的是：底稿 target 指向 + 外部源登记（显示文字未改）",
+        "显示名称：%s（未改）" % (row.get("display") or ""),
+        "附件名称：%s" % arch_text,
+        "源文件：%s → %s" % (rf_store_path(old_path) or "（无）", rf_store_path(new_path)),
+        "内容标记：%s → %s" % (rf_mask_hash(old_hash), rf_mask_hash(digest)),
+    ])
+    return {"digest": digest, "arch": arch, "dst": dst,
+            "copied": copied, "deleted": deleted}
 
 
 def rf_file_sig(path, idx=None):
@@ -1705,20 +1991,32 @@ def rf_ledger_sync(folder, idx=None):
         if it is None:
             continue
         kind = ch["kind"]
+        cells = "、".join(it.get("refs", [])) or "—"
         if kind == "replaced":
             arch = it.get("arch", "")
             dst = os.path.join(attach, arch)
+            old_hash = it.get("hash", "")
+            new_hash = ch.get("new_hash", "")
             if arch and os.path.isfile(ch["path"]) and os.path.isfile(dst):
                 rf_history_append(os.path.join(attach, "_history"), "替换",
                                   it.get("refs", ["—"])[0] if it.get("refs") else "—",
-                                  ch["path"], ch.get("new_hash", ""), folder)
+                                  ch["path"], new_hash, folder)
                 shutil.copy2(ch["path"], dst)
                 applied.append("替换：%s → 附件/%s（旧源文件已记录）" %
                                (os.path.basename(ch["path"]), arch))
-            it.update(path=ch["path"], hash=ch["new_hash"], size=ch["size"],
+                rf_op_log(folder, "源文件内容已更新", [
+                    "单元格：%s" % cells,
+                    "改的是：源文件内容（路径和显示名都没变）",
+                    "显示名称：%s（未改）" % arch,
+                    "附件名称：%s（已用新内容替换）" % arch,
+                    "源文件：%s（未改）" % rf_store_path(ch["path"]),
+                    "内容标记：%s → %s" % (rf_mask_hash(old_hash), rf_mask_hash(new_hash)),
+                ])
+            it.update(path=ch["path"], hash=new_hash, size=ch["size"],
                       mtime=ch["mtime"], synced=now, status="active")
         elif kind == "renamed":
-            before = os.path.basename(it.get("path", ""))
+            before = it.get("path", "")
+            old_hash = it.get("hash", "")
             it["path"] = ch["path"]
             if ch.get("new_hash"):
                 it.update(hash=ch["new_hash"], size=ch["size"], mtime=ch["mtime"])
@@ -1727,7 +2025,18 @@ def rf_ledger_sync(folder, idx=None):
             rf_history_append(os.path.join(attach, "_history"), "改名", ref,
                               ch["path"], it.get("hash", ""), folder)
             applied.append("改名：%s → %s（历史外部信息已同步）" %
-                           (before, os.path.basename(ch["path"])))
+                           (os.path.basename(before), os.path.basename(ch["path"])))
+            new_hash = it.get("hash", "")
+            hash_line = ("内容标记：%s（不变）" % rf_mask_hash(new_hash)) if new_hash == old_hash \
+                else ("内容标记：%s → %s" % (rf_mask_hash(old_hash), rf_mask_hash(new_hash)))
+            rf_op_log(folder, "源文件改名", [
+                "单元格：%s" % cells,
+                "改的是：源文件名称（内容一般不变）",
+                "显示名称：%s（未改）" % it.get("arch", ""),
+                "附件名称：%s（未改）" % it.get("arch", ""),
+                "源文件：%s → %s" % (rf_store_path(before) or "（无）", rf_store_path(ch["path"])),
+                hash_line,
+            ])
         else:
             it["status"] = "missing"
             applied.append("外部源文件不存在：%s（附件副本保留，链接不受影响）" %
@@ -1796,9 +2105,27 @@ def rf_ledger_register(folder, collect_result, idx=None):
     for entry in collect_result.get("manifest", []):
         src = entry.get("src", "")
         arch = entry.get("arch", "")
-        ref = "%s#%s" % (entry.get("file", ""), entry.get("idx", ""))
+        fname = entry.get("file", "")
+        # 规范化引用：优先 底稿!工作表!单元格，回退 底稿#序号
+        ref = entry.get("cell_ref") or "%s#%s" % (fname, entry.get("idx", ""))
         if not src or not arch:
             continue
+        if rf_in_archive(src, folder):
+            rf_ledger_forget(folder, fname, arch=arch,
+                             cell_ref=entry.get("cell_ref") or ref)
+            continue
+        doc = next((d for d in ledger["docs"] if d.get("file") == fname), None)
+        if doc is None:
+            doc = {"file": fname, "sheets": {}, "cells": []}
+            ledger["docs"].append(doc)
+        sheets = entry.get("sheets") or {}
+        if sheets:
+            doc["sheets"].update(sheets)
+        cell_ref = entry.get("cell_ref") or ""
+        if cell_ref and not any(c.get("at") == cell_ref for c in doc["cells"]):
+            doc["cells"].append({"at": cell_ref, "kind": "rel",
+                                 "source": "", "display": entry.get("display", ""),
+                                 "arch": arch})
         is_dir = os.path.isdir(src)
         if is_dir:
             key = "dir:" + os.path.normcase(os.path.abspath(src))
@@ -1823,8 +2150,107 @@ def rf_ledger_register(folder, collect_result, idx=None):
             it.setdefault("refs", []).append(ref)
         it.update(path=src, hash=digest, size=size, mtime=mtime, synced=now,
                   arch=arch, kind="dir" if is_dir else "file", status="active")
+        if cell_ref:
+            for c in doc["cells"]:
+                if c.get("at") == cell_ref:
+                    c["source"] = it.get("key", "")
     rf_ledger_save(folder, ledger)
     return ledger
+
+
+def rf_rename_archived(folder, rename_rows):
+    """已归档附件改名：底稿链接 target 指向新名、附件副本重命名、台账 arch 同步。
+    显示文字不动；多处同源引用同一个旧附件时只重命名一次、一起改指向。
+    rename_rows: [{fname, doc_path, row, new_name}]。返回统计与日志。"""
+    attach_dir = os.path.join(folder, ARCHIVE_DIR)
+    history = os.path.join(attach_dir, "_history")
+    docs = {}
+    for item in rename_rows:
+        docs.setdefault(item["doc_path"], {"fname": item["fname"], "rows": []})
+        docs[item["doc_path"]]["rows"].append(item)
+    # 旧名 → 新名映射（同一旧附件取一个目标名）
+    old_to_new = {}
+    for item in rename_rows:
+        old = os.path.basename(str(item["row"].get("attach") or ""))
+        new = os.path.basename(str(item["new_name"]).strip())
+        if old and new and new != old:
+            old_to_new.setdefault(old, new)
+
+    doc_rows = {}
+    plan_by_file = {}
+    touched = {}  # doc_path -> [(row, new_name)]，含自动纳入的同源行
+    for doc_path, info in docs.items():
+        fname = info["fname"]
+        # 全量扫描：凡指向本次旧附件的已归档行都一起改（同源多处不必逐个勾选）
+        scan = [r for r in rf_scan_one(doc_path, folder) if r.get("state") == "archived"]
+        full_rows = []
+        plan = []
+        hits = []
+        for rr in scan:
+            local_attach = os.path.basename(str(rr.get("local") or rr.get("attach") or ""))
+            new_name = old_to_new.get(os.path.basename(str(rr.get("attach") or local_attach)))
+            if not new_name:
+                continue
+            old_path = os.path.join(attach_dir, os.path.basename(str(rr.get("attach") or local_attach)))
+            dst = os.path.join(attach_dir, new_name)
+            full_rows.append(rr)
+            hits.append((rr, new_name))
+            plan.append((old_path, dst, new_name, False))
+        doc_rows[fname] = {"path": doc_path, "rows": full_rows}
+        plan_by_file[fname] = plan
+        touched[doc_path] = hits
+
+    rewritten = rf_rewrite_docs(doc_rows, plan_by_file, attach_dir, update_display=False)
+
+    # 物理附件重命名 + 台账 arch 同步，同一旧附件只处理一次
+    ledger = rf_ledger_load(folder)
+    done = {}
+    renamed = []
+    cells_by_old = {}
+    for doc_path, hits in touched.items():
+        fname = docs[doc_path]["fname"]
+        for row, new_name in hits:
+            old_attach = os.path.basename(str(row.get("attach") or ""))
+            cells_by_old.setdefault(old_attach, []).append((fname, row, new_name))
+
+    for old_attach, refs in cells_by_old.items():
+        new_name = refs[0][2]
+        old_path = os.path.join(attach_dir, old_attach)
+        new_path = os.path.join(attach_dir, new_name)
+        if old_attach not in done:
+            done[old_attach] = new_name
+            if os.path.isfile(old_path) and os.path.normcase(old_path) != os.path.normcase(new_path):
+                if not os.path.exists(new_path):
+                    try:
+                        os.replace(old_path, new_path)
+                        renamed.append((old_attach, new_name))
+                    except OSError:
+                        pass
+        # 台账：按旧 arch 找条目，改 arch；docs.cells 同步
+        it = rf_ledger_find_by_arch(folder, old_attach, refs[0][0], ledger)
+        if it is not None:
+            it["arch"] = new_name
+            it["synced"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        for doc in ledger.get("docs", []):
+            for c in doc.get("cells", []):
+                if os.path.basename(str(c.get("arch") or "")) == old_attach:
+                    c["arch"] = new_name
+
+    if renamed or cells_by_old:
+        rf_ledger_save(folder, ledger)
+
+    # 人话记录：一次操作一条，列出所有改名的单元格
+    if refs_list := [r for refs in cells_by_old.values() for r in refs]:
+        cells = "、".join(rf_cell_ref(fname, row) for fname, row, _n in refs_list)
+        pairs = "、".join("%s → %s" % (old, new) for old, new in done.items())
+        rf_op_log(folder, "改名归档附件", [
+            "单元格：%s" % cells,
+            "改的是：归档文件名（底稿链接指向跟着改，显示文字不动）",
+            "归档文件名：%s" % pairs,
+        ])
+    return {"rewritten": rewritten, "renamed": renamed,
+            "cells": [r for refs in cells_by_old.values() for r in refs],
+            "history": history, "attach": attach_dir}
 
 
 class RefilingApp:
@@ -1881,6 +2307,7 @@ class RefilingApp:
         self.log_visible = False
         self.preview_window = None
         self._repair_win = None
+        self._same_source_policy = None
         self._pending_broken_filter = False
         self.tree = None
         self._row_state = {}
@@ -2581,25 +3008,9 @@ class RefilingApp:
         self._pending_broken_filter = broken_only
         self.open_preview()
 
-    # ---------- 改名作用范围 ----------
-    def _rename_scope_text(self):
-        if self.rename_scope_var.get():
-            return "当前：源文件和归档文件一起改名"
-        return "当前：只改归档文件，源文件不动"
-
     def _hint_text(self):
         return ("点行首勾选归集　·　要统一名称：勾选链接显示文字 / 源文件名前的方框，或键入自定义名称　·　"
-                "未勾选 = 不改名字　·　" + self._rename_scope_text())
-
-    def _refresh_rename_scope_label(self):
-        label = getattr(self, "hint_label", None)
-        if label is None:
-            return
-        label.configure(text=self._hint_text())
-
-    def _on_rename_scope_change(self):
-        self._refresh_rename_scope_label()
-        self.log("[改名范围] " + self._rename_scope_text())
+                "未勾选 = 不改名字　·　已归档行：勾选并选了名字才改名，只勾选不选名字不做事")
 
     # ---------- 处理结果明细表 ----------
     def _summary_action(self, row):
@@ -2612,6 +3023,8 @@ class RefilingApp:
         if state == "invalid":
             return row.get("status", "格式异常 · 跳过")
         if state == "archived":
+            if str(row.get("status", "")).startswith("已归档 · 已改名"):
+                return row["status"]
             return row.get("ledger_verdict") or "已在归集目录 · 不重复复制"
         if state == "lan":
             return "局域网 · 仅复制" if row.get("check") else "局域网 · 当前不可访问"
@@ -2798,8 +3211,8 @@ class RefilingApp:
         self._accent_btn(foot, "强制重指", force_repoint).pack(
             side="right", padx=(0, 8))
 
-        tk.Label(win, text="强制重指：从路径1（源文件夹）、路径2（附件文件夹）搜索结果中选定文件，"
-                           "或自选路径，重新指定台账登记的源文件；不改底稿链接、不覆盖附件副本",
+        tk.Label(win, text="强制重指：从源文件夹搜索结果中选定文件，或自选路径，"
+                           "用新外部文件更新附件并改底稿 target 指向；显示文字不改，台账源记为外部路径",
                  bg=self.BG, fg=self.TXT_DIM, font=self._note_font()).pack(
                      fill="x", padx=16, pady=(0, 10))
 
@@ -2903,31 +3316,25 @@ class RefilingApp:
             tk.Label(line, text=v, bg=self.SURFACE, fg=self.TXT, anchor="w",
                      font=self._note_font()).pack(side="left")
 
-        # 方式一：按 hash 双路径搜索
+        # 方式一：按 hash 搜索源文件夹
         sec1 = tk.Frame(win, bg=self.SURFACE, highlightbackground="#D5D5D5",
                         highlightthickness=1)
         sec1.pack(fill="x", padx=16, pady=(2, 6))
-        tk.Label(sec1, text="方式一　按 hash 自动搜索（路径1 源文件夹 + 路径2 附件文件夹）",
+        tk.Label(sec1, text="方式一　按 hash 自动搜索（源文件夹）",
                  bg=self.SURFACE, fg=self.INFO_FG, font=(self.FONT, 9, "bold"),
                  anchor="w").pack(fill="x", padx=10, pady=(6, 2))
         tk.Label(sec1, text="未登记 hash：先按文件名找回源文件并现场补全 hash；"
                             "找不到才降级为「文件名+大小」候选（标注未校验）",
                  bg=self.SURFACE, fg=self.TXT_DIM,
                  font=self._note_font(), anchor="w").pack(fill="x", padx=10)
-        for caption, default in (("路径1 源文件夹", origin_dir),
-                                 ("路径2 附件文件夹", os.path.join(scan_root, ARCHIVE_DIR) if scan_root else "")):
-            r = tk.Frame(sec1, bg=self.SURFACE)
-            r.pack(fill="x", padx=10, pady=2)
-            tk.Label(r, text=caption, bg=self.SURFACE, fg=self.TXT_DIM,
-                     width=14, anchor="w", font=self._note_font()).pack(side="left")
-            var = tk.StringVar(value=default)
-            ttk.Entry(r, textvariable=var, style="LC.TEntry").pack(
-                side="left", padx=6, fill="x", expand=True)
-            self._outline_btn(r, "浏览…", lambda v=var: self._pick_dir(v)).pack(side="left")
-            if caption.startswith("路径1"):
-                scope1_var = var
-            else:
-                scope2_var = var
+        scope1_var = tk.StringVar(value=origin_dir)
+        r = tk.Frame(sec1, bg=self.SURFACE)
+        r.pack(fill="x", padx=10, pady=2)
+        tk.Label(r, text="源文件夹", bg=self.SURFACE, fg=self.TXT_DIM,
+                 width=14, anchor="w", font=self._note_font()).pack(side="left")
+        ttk.Entry(r, textvariable=scope1_var, style="LC.TEntry").pack(
+            side="left", padx=6, fill="x", expand=True)
+        self._outline_btn(r, "浏览…", lambda v=scope1_var: self._pick_dir(v)).pack(side="left")
 
         r2 = tk.Frame(sec1, bg=self.SURFACE)
         r2.pack(fill="x", padx=10, pady=(2, 4))
@@ -2944,8 +3351,7 @@ class RefilingApp:
         res_tree.pack(fill="x", padx=10, pady=(2, 4))
         self._accent_btn(
             r2, "按 hash 搜索",
-            lambda: self._repair_hash_search(res_tree, row,
-                                             scope1_var.get(), scope2_var.get())
+            lambda: self._repair_hash_search(res_tree, row, scope1_var.get())
         ).pack(side="left")
 
         # 方式二：手动指定
@@ -2972,16 +3378,18 @@ class RefilingApp:
 
         foot = tk.Frame(win, bg=self.BG)
         foot.pack(fill="x", padx=16, pady=(4, 12))
-        foot_note = ("重指只更新台账登记的源文件路径与 hash，不改底稿链接、不覆盖附件副本；"
-                     "可从路径1/路径2搜索结果选，或自选路径"
+        foot_note = ("重指把新外部文件复制进附件并改底稿 target 指向，显示文字不改；"
+                     "台账源仍记外部路径，可从源文件夹搜索结果选或自选路径"
                      if force else
                      "修复只更新指向；附件随归集复制进「附件」夹，打包整个文件夹即完成归档")
         tk.Label(foot, text=foot_note,
                  bg=self.BG, fg=self.TXT_DIM, font=self._note_font()).pack(side="left")
         self._outline_btn(foot, "取消", win.destroy).pack(side="right")
-        apply_cmd = (lambda: self._apply_force_repoint(fname, row, path_var.get(), win)
-                     if force else
-                     lambda: self._apply_repair(fname, row, path_var.get(), win))
+        def apply_cmd():
+            if force:
+                self._apply_force_repoint(fname, row, path_var.get(), win)
+            else:
+                self._apply_repair(fname, row, path_var.get(), win)
         self._accent_btn(foot, "应用重指" if force else "应用修复", apply_cmd).pack(
             side="right", padx=(0, 8))
 
@@ -2992,6 +3400,11 @@ class RefilingApp:
         win.geometry("%dx%d+%d+%d" % (w, h, x, y))
         win.grab_set()
         win.focus_force()
+
+        def auto_search():
+            if win.winfo_exists():
+                self._repair_hash_search(res_tree, row, scope1_var.get())
+        win.after(80, auto_search)
 
     def _on_repair_destroyed(self, event):
         if event.widget is getattr(self, "_repair_win", None):
@@ -3023,21 +3436,24 @@ class RefilingApp:
                 return f["path"]
         return None
 
-    def _repair_hash_search(self, tree, row, scope1, scope2):
+    def _repair_hash_search(self, tree, row, scope1):
         for iid in tree.get_children():
             tree.delete(iid)
         tree.full_paths = {}
         digest = row.get("ledger_hash") or row.get("hash") or ""
         want = os.path.basename(row.get("attach") or "")
         want_stem = os.path.splitext(want)[0]
+        scan_root = getattr(self, "_scan_folder", "")
         exact = []
         similar = []
-        for root in (scope1.strip(), scope2.strip()):
+        for root in (scope1.strip(),):
             if not root or not os.path.isdir(root):
                 continue
-            source = "路径1" if root == scope1.strip() else "路径2"
+            source = "源文件夹"
             for full in rf_walk_files([root], include_archive=True):
                 if not os.path.isfile(full):
+                    continue
+                if scan_root and rf_in_archive(full, scan_root):
                     continue
                 name = os.path.basename(full)
                 stem = os.path.splitext(name)[0]
@@ -3064,6 +3480,61 @@ class RefilingApp:
                                       "%.0f KB" % (os.path.getsize(full) / 1024), hit),
                               tags=(tag,))
             tree.full_paths[iid] = full
+
+    def _ask_same_source(self, parent, current, remaining, old_name, places, new_name):
+        """同源单元格逐处确认：是/否 只管当前，全是/全否 从当前起含当前记住。"""
+        result = {"value": "no"}
+        dlg = tk.Toplevel(parent)
+        dlg.title("同源单元格")
+        dlg.configure(bg=self.BG)
+        dlg.transient(parent)
+        dlg.resizable(False, False)
+        box = tk.Frame(dlg, bg=self.SURFACE, highlightbackground="#D5D5D5",
+                       highlightthickness=1)
+        box.pack(fill="both", expand=True, padx=12, pady=12)
+        tk.Label(box,
+                 text="当前：%s；剩余 %d 处（含当前）的源文件也指向「%s」：" %
+                 (current, remaining, old_name),
+                 bg=self.SURFACE, fg=self.TXT, font=(self.FONT, 10, "bold"),
+                 anchor="w").pack(fill="x", padx=12, pady=(10, 4))
+        tk.Label(box, text=places, bg=self.SURFACE, fg=self.TXT_DIM,
+                 font=self._note_font(), justify="left", anchor="w").pack(
+            fill="x", padx=12)
+        tk.Label(box, text="本处是否修复为「%s」？" % new_name,
+                 bg=self.SURFACE, fg=self.TXT, font=(self.FONT, 10),
+                 anchor="w").pack(fill="x", padx=12, pady=(8, 2))
+        tk.Label(box, text="「是/否」只决定当前这处；「全是/全否」从当前这处起（含当前）应用到后面所有位置。",
+                 bg=self.SURFACE, fg=self.TXT_DIM, font=self._note_font(),
+                 anchor="w").pack(fill="x", padx=12, pady=(2, 10))
+
+        def finish(value):
+            result["value"] = value
+            dlg.destroy()
+
+        bf = tk.Frame(box, bg=self.SURFACE)
+        bf.pack(fill="x", padx=12, pady=(0, 12))
+        self._outline_btn(bf, "全否", lambda: finish("none")).pack(side="left")
+        self._outline_btn(bf, "否", lambda: finish("no")).pack(side="left", padx=6)
+        self._accent_btn(bf, "全是", lambda: finish("all")).pack(side="right")
+        self._outline_btn(bf, "是", lambda: finish("yes")).pack(side="right", padx=6)
+        dlg.protocol("WM_DELETE_WINDOW", lambda: finish("no"))
+        dlg.bind("<Escape>", lambda _e: finish("no"))
+        # 模态窗必须显式定位：否则会被窗口管理器放到屏幕外或父窗口背后，
+        # 用户看不到它，程序却卡在 wait_window，表现为「点了没反应、窗口不关」。
+        dlg.update_idletasks()
+        w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
+        px = parent.winfo_rootx() + parent.winfo_width() // 2
+        py = parent.winfo_rooty() + parent.winfo_height() // 2
+        sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
+        x = max(0, min(px - w // 2, sw - w))
+        y = max(0, min(py - h // 2, sh - h))
+        dlg.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        dlg.grab_set()
+        dlg.lift()
+        dlg.focus_force()
+        parent.wait_window(dlg)
+        return result["value"]
+
     def _apply_repair(self, fname, row, path, win):
         path = (path or "").strip()
         if not path or not os.path.exists(path):
@@ -3074,40 +3545,109 @@ class RefilingApp:
             messagebox.showerror(APP_NAME, "找不到对应底稿文件，无法修复。", parent=win)
             return
         scan_root = getattr(self, "_scan_folder", "")
-        # 同底稿内指向同一源文件的所有行（含 rels 与 HYPERLINK 公式）一起重指
         siblings = []
         for f, rows in self.scan_files:
             if f == fname:
                 siblings = rows
                 break
-        key = rf_repair_source_key(row)
         same_rows = [r for r in siblings
-                     if r is row or rf_repair_source_key(r) == key]
+                     if r is row or rf_same_source(r, row)]
+        others = [r for r in same_rows if r is not row]
+        # 同源「全是/全否」策略只在本次修复的剩余位置生效，每次修复重新询问，
+        # 否则上一次的选择会残留下来静默拦截后续所有修复的同源弹窗。
+        self._same_source_policy = None
+        old_src = row.get("origin") or row.get("local") or ""
+        old_name = os.path.basename(old_src or row.get("attach") or "") or "同一源文件"
+        shown_name = row.get("display") or ""
+        old_attach_name = row.get("attach") or ""
+        old_hash = row.get("ledger_hash") or row.get("hash") or ""
         if not self.ensure_docs_closed([doc_path], "修复"):
             return
+
+        fixed_rows = []
+        log_indices = []
+
+        def finish_one(r, info):
+            old_attach = r.get("attach", "")
+            log_indices.append(r.get("ref_key") or r.get("src") or "—")
+            r.update(attach=info["arch"], final=info["arch"],
+                     target="附件\\" + info["arch"], keep="—", picked=False,
+                     custom="", refs="1", repaired=True,
+                     status="已修复 · 已归集到附件", state="archived", check=False,
+                     origin=path, found=info["arch"], hash=info["digest"])
+            if scan_root:
+                try:
+                    rf_ledger_repoint(scan_root, old_attach, fname, path,
+                                      arch=info["arch"], row=r)
+                except Exception as exc:
+                    self.log("[断链修复] 台账同步失败：" + str(exc))
+            self._refresh_after_repair(r)
+            fixed_rows.append(r)
+
         try:
-            info = rf_repair_link(doc_path, row, path, scan_root, siblings=same_rows)
+            info = rf_repair_link(doc_path, row, path, scan_root,
+                                  siblings=[row], write_log=False)
         except Exception as exc:
             self.log("修复失败：" + str(exc))
             messagebox.showerror(APP_NAME, "修复失败：\n" + str(exc), parent=win)
             return
-        name = info["arch"]
-        affected = info.get("fixed", 1)
-        for r in same_rows:
-            old_attach = r.get("attach", "")
-            r.update(attach=name, final=name, target="附件\\" + name,
-                     keep="—", picked=False, custom="", refs="1", repaired=True,
-                     status="已修复 · 已归集到附件", state="archived", check=False,
-                     origin=path, found=name, hash=info["digest"])
-            if scan_root:
-                try:
-                    rf_ledger_repoint(scan_root, old_attach, fname, path, arch=name)
-                except Exception as exc:
-                    self.log("[断链修复] 台账同步失败：" + str(exc))
-            self._refresh_after_repair(r)
+        finish_one(row, info)
+
+        for idx, other in enumerate(others):
+            remaining = len(others) - idx
+            policy = getattr(self, "_same_source_policy", None)
+            if policy is None:
+                current = other.get("src") or "—"
+                future = others[idx + 1:]
+                places_lines = ["[当前] %s" % current]
+                places_lines += ["· %s" % (r.get("src") or "—") for r in future[:8]]
+                if len(future) > 8:
+                    places_lines.append("… 另有 %d 处" % (len(future) - 8))
+                choice = self._ask_same_source(win, current, remaining, old_name,
+                                               "\n".join(places_lines),
+                                               os.path.basename(path))
+                if choice in ("all", "none"):
+                    policy = choice == "all"
+                    self._same_source_policy = policy
+                else:
+                    policy = choice == "yes"
+            if not policy:
+                continue
+            try:
+                other_info = rf_repair_link(doc_path, other, path, scan_root,
+                                            siblings=[other], write_log=False)
+            except Exception as exc:
+                self.log("同源修复失败：" + str(exc))
+                messagebox.showerror(APP_NAME, "同源修复失败：\n" + str(exc), parent=win)
+                break
+            finish_one(other, other_info)
+
+        if fixed_rows:
+            doc_dir = os.path.dirname(doc_path)
+            history = os.path.join(doc_dir, ARCHIVE_DIR, "_history")
+            if info["history"] != "—":
+                for index in log_indices:
+                    rf_history_append(history, "重指", index, path,
+                                      info["digest"], scan_root)
+            cells = "、".join(rf_cell_ref(fname, r) for r in fixed_rows)
+            new_attach = info["arch"]
+            arch_line = ("附件名称：%s（未改）" % old_attach_name
+                         if new_attach == old_attach_name else
+                         "附件名称：%s → %s" % (old_attach_name or "（无）", new_attach))
+            rf_op_log(doc_dir, "改选源文件", [
+                "单元格：%s" % cells,
+                "改的是：源文件（换了一个源头文件）",
+                "显示名称：%s（未改）" % shown_name,
+                arch_line,
+                "源文件：%s → %s" % (rf_store_path(old_src) or "（无）",
+                                     rf_store_path(path)),
+                "内容标记：%s → %s" % (rf_mask_hash(old_hash),
+                                     rf_mask_hash(info["digest"])),
+            ])
         win.destroy()
-        self.log("[断链修复] %s → 附件\\%s（%d 处同源链接，源：%s，留痕：%s）" %
-                 (row["display"], name, affected, path, info["history"]))
+        self.log("[断链修复] %s → 附件\\%s（已修 %d/%d 处，源：%s，留痕：%s）" %
+                 (shown_name, info["arch"], len(fixed_rows), len(same_rows),
+                  path, info["history"]))
 
     def _apply_force_repoint(self, fname, row, path, win):
         path = (path or "").strip()
@@ -3118,18 +3658,29 @@ class RefilingApp:
         if not scan_root:
             messagebox.showinfo(APP_NAME, "尚未选择底稿文件夹，无法更新源文件记录。", parent=win)
             return
+        doc_path = self._doc_path_for(fname)
+        if not doc_path:
+            messagebox.showerror(APP_NAME, "找不到对应底稿文件，无法重指。", parent=win)
+            return
+        if not self.ensure_docs_closed([doc_path], "强制重指"):
+            return
         try:
-            info = rf_ledger_force_repoint(scan_root, fname, row, path)
+            info = rf_ledger_force_repoint(scan_root, fname, row, path,
+                                           doc_path=doc_path)
         except Exception as exc:
             self.log("[强制重指源文件] 失败：" + str(exc))
             messagebox.showerror(APP_NAME, "强制重指源文件失败：\n" + str(exc), parent=win)
             return
         status = "源文件已重指"
-        row.update(ledger_verdict=status, status=status, hash=info["digest"],
-                   ledger_hash=info["digest"], ledger_path=path)
+        row.update(ledger_verdict=status, status=status, state="archived",
+                   hash=info["digest"], ledger_hash=info["digest"], ledger_path=path,
+                   attach=info["arch"], final=info["arch"], found=info["arch"],
+                   target="附件\\" + info["arch"], origin=path, custom="",
+                   repaired=True, check=False)
         self._refresh_after_repair(row)
-        self.log("[强制重指源文件] %s → %s（hash %s，底稿链接与附件副本未改动）" %
-                 (row["display"], path, (info["digest"] or "无")[:16] + "…" if info["digest"] else "无"))
+        self.log("[强制重指源文件] %s → 附件\\%s（target 已更新，源：%s，hash %s）" %
+                 (row["display"], info["arch"], path,
+                  (info["digest"] or "无")[:16] + "…" if info["digest"] else "无"))
         win.destroy()
 
     def _refresh_after_repair(self, row):
@@ -3146,7 +3697,7 @@ class RefilingApp:
         if ptree is not None:
             for iid, st in self._row_state.items():
                 if st["kind"] == "row" and st["row"] is row:
-                    st["disabled"] = not row.get("check", False)
+                    st["disabled"] = not rf_row_actionable(row)
                     st["checked"] = bool(row.get("check", False))
                     ptree.item(iid,
                                values=(row["src"], _pick_cell(row["display"]),
@@ -3444,7 +3995,15 @@ class RefilingApp:
         dlg.protocol("WM_DELETE_WINDOW", lambda: close("skip"))
         dlg.bind("<Escape>", lambda _e: close("skip"))
         dlg.update_idletasks()
+        w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - h) // 2
+        sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
+        x, y = max(0, min(x, sw - w)), max(0, min(y, sh - h))
+        dlg.geometry("%dx%d+%d+%d" % (w, h, x, y))
         dlg.grab_set()
+        dlg.lift()
+        dlg.focus_force()
         dlg.wait_window()
         return chosen["value"]
 
@@ -3599,12 +4158,6 @@ class RefilingApp:
         self.collect_btn = self._accent_btn(bar, "\u25b6  归集勾选", self.on_collect)
         self.collect_btn.pack(side="right", padx=2, pady=4)
 
-        rename_bar = tk.Frame(win, bg=self.BG)
-        rename_bar.pack(fill="x", side="top")
-        self.rename_scope_var = tk.BooleanVar(value=False)
-        self._make_check(rename_bar, "改名也改源文件", self.rename_scope_var,
-                         self._on_rename_scope_change).pack(side="left", padx=(10, 8), pady=(2, 4))
-
         tk.Frame(win, bg=self.LINE, height=1).pack(fill="x", side="top")
 
         # 筛选行
@@ -3744,7 +4297,7 @@ class RefilingApp:
             self._row_state[parent] = {"kind": "file", "children": [], "checked": False,
                                        "index": fi, "visible": True, "attached": True}
             for ri, row in enumerate(rows):
-                disabled = not row.get("check", False)
+                disabled = not rf_row_actionable(row)
                 row.setdefault("picked", False)
                 iid = tree.insert(parent, "end", text="",
                                   values=(row["src"], _pick_cell(row["display"]),
@@ -3877,6 +4430,10 @@ class RefilingApp:
         final = row.get("final", "—")
         if final and final != "—" and row.get("state") in COLLECTIBLE:
             return "附件\\" + final
+        # 已归档行扫描时 target 为「—」，显示当前附件名；选了新名则预览新名。
+        if row.get("state") == "archived":
+            name = final if final and final != "—" else row.get("attach", "")
+            return ("附件\\" + name) if name else "—"
         return row.get("target", "—")
 
     def _refresh_row(self, iid):
@@ -4171,9 +4728,8 @@ class RefilingApp:
             if f == fname:
                 siblings = rows
                 break
-        key = rf_repair_source_key(row)
         same_rows = [r for r in siblings
-                     if r is row or rf_repair_source_key(r) == key]
+                     if r is row or rf_same_source(r, row)]
         if not self.ensure_docs_closed([doc_path], "改选源文件"):
             return
         try:
@@ -4191,7 +4747,7 @@ class RefilingApp:
                      origin=path, found=name, local=path, hash=info["digest"])
             if scan_root:
                 try:
-                    rf_ledger_repoint(scan_root, old_attach, fname, path, arch=name)
+                    rf_ledger_repoint(scan_root, old_attach, fname, path, arch=name, row=r)
                 except Exception as exc:
                     self.log("[改选源文件] 台账同步失败：" + str(exc))
             self._refresh_after_repair(r)
@@ -4293,7 +4849,16 @@ class RefilingApp:
             timer["id"] = dlg.after(500, poll)
 
         dlg.protocol("WM_DELETE_WINDOW", lambda: finish(False))
+        dlg.update_idletasks()
+        w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - h) // 2
+        sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
+        x, y = max(0, min(x, sw - w)), max(0, min(y, sh - h))
+        dlg.geometry("%dx%d+%d+%d" % (w, h, x, y))
         dlg.grab_set()
+        dlg.lift()
+        dlg.focus_force()
         poll()
         self.root.wait_window(dlg)
         ok = result["value"]
@@ -4314,7 +4879,7 @@ class RefilingApp:
         n = len(rows)
         sync_n = sum(1 for iid in rows if verdict_pending(self._row_state[iid]["row"]))
         rename_only = sum(1 for iid in rows
-                          if self._row_state[iid]["row"]["state"] == "normal"
+                          if self._row_state[iid]["row"]["state"] == "archived"
                           and self._row_state[iid]["row"].get("picked"))
         parts = ["已选 %d 项" % n]
         if sync_n:
@@ -4368,24 +4933,43 @@ class RefilingApp:
             messagebox.showinfo(APP_NAME, "没有可归集的真实底稿。\n请先用「扫描链接」选择底稿文件夹。",
                                 parent=self.preview_window)
             return
-        # 勾选行分两类：已归档变动行覆盖附件副本+写history+更新台账（replaced）；其余行走归集复制
+        # 勾选行分三类：已归档且选了新名→改名落盘；已归档待同步→覆盖副本；其余→归集复制。
+        # 已归档行只勾选、没选名字 → 不做事，静默跳过。
         sync_rows = []
         picked = {}
+        rename_items = []
         for iid in checked:
             row = self._row_state[iid]["row"]
-            if row.get("state") == "archived" and verdict_pending(row):
-                sync_rows.append(row)
-                continue
+            where = None
             for fname, rows in self.scan_files:
                 for idx, rr in enumerate(rows):
                     if rr is row:
-                        picked[(fname, idx)] = {
-                            "picked": row.get("picked", False),
-                            "final": row.get("final", "—"),
-                            "keep": row.get("keep", "—"),
-                            "custom": row.get("custom", ""),
-                        }
+                        where = (fname, idx)
                         break
+                if where:
+                    break
+            if row.get("state") == "archived":
+                final = row.get("final", "—")
+                wants_rename = (row.get("picked", False) and final and final != "—"
+                                and final != row.get("attach"))
+                if wants_rename and where:
+                    fname, _idx = where
+                    doc_path = self._doc_path_for(fname)
+                    if doc_path:
+                        rename_items.append({"fname": fname, "doc_path": doc_path,
+                                             "row": row, "new_name": final})
+                    continue
+                if verdict_pending(row):
+                    sync_rows.append(row)
+                continue
+            if where:
+                fname, idx = where
+                picked[(fname, idx)] = {
+                    "picked": row.get("picked", False),
+                    "final": row.get("final", "—"),
+                    "keep": row.get("keep", "—"),
+                    "custom": row.get("custom", ""),
+                }
         notes = []
         # 第一类：源文件有变动的已归档行——真正覆盖副本、写 history、更新台账
         if sync_rows:
@@ -4401,7 +4985,32 @@ class RefilingApp:
                 self.log("同步失败：" + str(exc))
                 messagebox.showerror(APP_NAME, "同步失败：\n" + str(exc), parent=self.preview_window)
                 return
-        # 第二类：普通归集行
+        # 第二类：已归档行改名——底稿 target 改指向、附件副本重命名、台账与人话记录同步
+        if rename_items:
+            rename_docs = list(dict.fromkeys(it["doc_path"] for it in rename_items))
+            if not self.ensure_docs_closed(rename_docs, "改名"):
+                return
+            try:
+                rres = rf_rename_archived(folder, rename_items)
+                for line in rres["rewritten"]:
+                    self.log("改名改写：%s · %d 处" % (line["file"], line["changed"]))
+                for old, new in rres["renamed"]:
+                    self.log("附件改名：%s → %s" % (old, new))
+                notes.append("改名 %d 项" % len(rename_items))
+                # 界面同步：含自动纳入的同源行，清勾选、写回新归档名与状态
+                for _fname, row, new_name in rres["cells"]:
+                    row["attach"] = new_name
+                    row["final"] = "—"
+                    row["picked"] = False
+                    row["keep"] = "—"
+                    row["custom"] = ""
+                    row["check"] = False
+                    row["status"] = "已归档 · 已改名 → " + new_name
+            except Exception as exc:
+                self.log("改名失败：" + str(exc))
+                messagebox.showerror(APP_NAME, "改名失败：\n" + str(exc), parent=self.preview_window)
+                return
+        # 第三类：普通归集行
         result = None
         if picked:
             doc_paths = []
@@ -4412,7 +5021,7 @@ class RefilingApp:
             if not self.ensure_docs_closed(doc_paths, "归集"):
                 return
             try:
-                result = rf_collect(folder, data, picked, self.rename_scope_var.get())
+                result = rf_collect(folder, data, picked)
                 rf_ledger_register(folder, result)
             except Exception as exc:
                 self.log("归集失败：" + str(exc))
@@ -4440,12 +5049,11 @@ class RefilingApp:
                                     rows[i]["status"] = rr["status"]
                 self.log("附件目录：" + result["attach"])
                 self.log("留痕目录：" + result["history"])
-                for item in result["renamed_sources"]:
-                    self.log("源文件改名：" + item["src"] + " → " + item["result"])
             else:
                 self.log("勾选链接中没有可归集的真实文件。")
         if not notes:
-            messagebox.showinfo(APP_NAME, "勾选链接中没有可执行的操作。", parent=self.preview_window)
+            # 已归档行只勾选、没选名字：按设计不执行任何操作，也不打扰用户。
+            self.log("勾选行没有可执行操作（已归档行需先选新名才会改名）。")
             return
         # 归集/同步完成后回到主界面处理结果
         self.show_summary()

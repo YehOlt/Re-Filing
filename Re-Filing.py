@@ -36,7 +36,7 @@ try:
 except ImportError:
     comtypes = auto = None
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 APP_NAME = "Re-Filing"
 
 # 扫描进度：单例操作，用模块级快照跨后台线程与 UI 轮询传递。
@@ -4255,8 +4255,12 @@ class RefilingApp:
             webbrowser.open(target)
             self.log("已打开发布页：" + target)
 
+    def silent_check_update(self):
+        """启动时自动检查一次：无新版或失败只写日志，有新版照常三选一。"""
+        self.check_for_update()
+
     def check_for_update(self):
-        self.log("检查更新：正在获取版本清单…")
+        self.log("检查更新：正在获取版本清单… " + MANIFEST_API)
         box = queue.Queue()
 
         def worker():
@@ -4271,7 +4275,7 @@ class RefilingApp:
                 self.root.after(100, poll)
                 return
             if err:
-                self.log("检查更新失败：" + err)
+                self.log("检查更新失败：%s｜主清单：%s｜备用：%s" % (err, MANIFEST_API, MANIFEST_RAW))
                 return
             latest = manifest["version"]
             if rf_compare_versions(latest, VERSION) <= 0:
@@ -4302,12 +4306,13 @@ class RefilingApp:
                 self.root.after(100, poll)
                 return
             if err:
-                self.log("更新下载失败：" + err)
+                self.log("更新下载失败：%s｜下载地址：%s" % (err, manifest.get("url", "")))
                 messagebox.showerror(APP_NAME, "更新下载失败：\n" + err, parent=self.root)
                 return
             self.log("下载完成并通过校验：" + path)
             ok, err = rf_launch_verified_exe(path, updated_from=VERSION)
             if not ok:
+                self.log("新版启动失败：%s｜文件：%s" % (err, path))
                 messagebox.showerror(APP_NAME, "新版已下载但启动失败：\n" + err,
                                      parent=self.root)
                 return
@@ -5321,6 +5326,7 @@ def main():
     if updated_from:
         app.log("已由旧版 v%s 更新而来。" % updated_from)
     root.protocol("WM_DELETE_WINDOW", app.on_closing)
+    root.after(600, app.silent_check_update)
     root.mainloop()
 
 

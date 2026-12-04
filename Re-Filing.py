@@ -23,7 +23,7 @@ try:
 except ImportError:
     Image = ImageDraw = ImageTk = None
 
-VERSION = "0.0.10"
+VERSION = "0.0.11"
 APP_NAME = "Re-Filing"
 
 
@@ -396,6 +396,81 @@ def rf_under_root(path, root):
         return False
 
 
+def rf_path_roots():
+    """本机可移植路径根：OneDrive 优先于用户目录。"""
+    out = []
+    if os.name != "nt":
+        return out
+    seen = set()
+
+    def add(token, root):
+        if not root or not os.path.isdir(root):
+            return
+        key = os.path.normcase(os.path.abspath(root))
+        if key in seen:
+            return
+        seen.add(key)
+        out.append((token, key))
+
+    for name in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        add("%OneDrive%", os.environ.get(name, "").strip())
+    try:
+        import winreg
+        base = r"Software\Microsoft\OneDrive\Accounts"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base) as key:
+            i = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(key, i)
+                except OSError:
+                    break
+                i += 1
+                try:
+                    with winreg.OpenKey(key, sub) as sk:
+                        val, _ = winreg.QueryValueEx(sk, "UserFolder")
+                    add("%OneDrive%", val)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    add("%USERPROFILE%", os.environ.get("USERPROFILE", "").strip())
+    return out
+
+
+def rf_store_path(path):
+    """把本机绝对路径转成跨机可展开的占位符路径。"""
+    if not path or os.name != "nt" or "%" in path:
+        return path
+    p = os.path.abspath(path)
+    pn = os.path.normcase(p)
+    best = None
+    for token, root in rf_path_roots():
+        try:
+            if os.path.commonpath([pn, root]) != root:
+                continue
+            if best is None or len(root) > len(best[0]):
+                best = (root, token)
+        except (OSError, ValueError):
+            continue
+    if best is None:
+        return path
+    rel = os.path.relpath(p, best[0])
+    return best[1] if rel in (".", "") else best[1] + os.sep + rel
+
+
+def rf_resolve_path(stored):
+    """展开占位符；变量缺失时保留原占位符，交给 hash 找回兜底。"""
+    if not stored:
+        return ""
+    if os.name != "nt":
+        return stored
+    p = os.path.expandvars(stored)
+    if "%" in p:
+        for token, root in rf_path_roots():
+            p = re.sub(re.escape(token), lambda _m: root, p, flags=re.I)
+    return p if "%" not in p else stored
+
+
 def rf_walk_files(roots, include_archive=False):
     seen = set()
     for root in roots:
@@ -721,7 +796,8 @@ def rf_history_append(history_dir, action, index, src, digest="", root=None):
     path = os.path.join(history_dir, HISTORY_FILE)
     record = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"),
               "action": action, "index": index,
-              "name": os.path.basename(src), "hash": digest, "path": src}
+              "name": os.path.basename(rf_resolve_path(src)), "hash": digest,
+              "path": rf_store_path(src)}
     records = []
     try:
         with open(path, encoding="utf-8") as f:
@@ -734,6 +810,9 @@ def rf_history_append(history_dir, action, index, src, digest="", root=None):
                 except ValueError:
                     continue
                 if rec.get("index") != index:
+                    p = rec.get("path", "")
+                    if p and "%" not in p:
+                        rec["path"] = rf_store_path(p)
                     records.append(rec)
     except OSError:
         pass
@@ -1093,6 +1172,10 @@ def rf_ledger_load(folder):
         with open(rf_ledger_path(folder), encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict) and isinstance(data.get("items"), list):
+            for it in data["items"]:
+                p = it.get("path", "")
+                if p and "%" not in p:
+                    it["path"] = rf_store_path(p)
             return data
     except (OSError, ValueError):
         pass
@@ -1100,6 +1183,10 @@ def rf_ledger_load(folder):
 
 
 def rf_ledger_save(folder, ledger):
+    for it in ledger.get("items", []):
+        p = it.get("path", "")
+        if p and "%" not in p:
+            it["path"] = rf_store_path(p)
     ledger["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     ledger["root"] = folder
     if not ledger.get("created"):
@@ -1129,7 +1216,7 @@ def rf_ledger_find_by_arch(folder, attach, fname=None, ledger=None):
     if not hits:
         return None
     # 优先取路径仍存在的；否则取最近同步的一条
-    alive = [it for it in hits if os.path.isfile(it.get("path", ""))]
+    alive = [it for it in hits if os.path.isfile(rf_resolve_path(it.get("path", "")))]
     return (alive or hits)[-1]
 
 
@@ -1183,13 +1270,48 @@ def rf_ledger_index(folder, idx=None):
     return idx
 
 
+def rf_find_portable(idx, path, key, size, old_hash, folder):
+    """占位符失效时，在常用根目录按文件名+大小预筛，再按 hash 找回外部源文件。"""
+    roots = []
+    prof = os.environ.get("USERPROFILE", "").strip() if os.name == "nt" else ""
+    for sub in ("Desktop", "Documents"):
+        d = os.path.join(prof, sub) if prof else ""
+        if d and os.path.isdir(d) and d not in roots:
+            roots.append(d)
+    for _token, root in rf_path_roots():
+        if root not in roots:
+            roots.append(root)
+    base = os.path.basename(path).lower()
+    for cand in rf_walk_files(roots, include_archive=False):
+        if os.path.basename(cand).lower() != base:
+            continue
+        if rf_in_archive(cand, folder):
+            continue
+        if os.name == "nt":
+            try:
+                attrs = ctypes.windll.kernel32.GetFileAttributesW(cand)
+                if attrs != -1 and (attrs & 0x00001000 or attrs & 0x00040000):
+                    continue
+            except Exception:
+                pass
+        try:
+            if size and os.path.getsize(cand) != size:
+                continue
+        except OSError:
+            continue
+        digest = rf_hash_cached(cand, idx)
+        if (key and digest == key) or (old_hash and digest == old_hash):
+            return cand
+    return None
+
+
 def rf_ledger_check(folder, idx=None):
     """只读检测台账条目的源文件变更，不写盘。"""
     ledger = rf_ledger_load(folder)
     idx = rf_ledger_index(folder, idx)
     changes = []
     for it in ledger["items"]:
-        path = it.get("path", "")
+        path = rf_resolve_path(it.get("path", ""))
         key = it.get("key", "")
         old_hash = it.get("hash", "")
         is_dir = it.get("kind") == "dir"
@@ -1233,6 +1355,8 @@ def rf_ledger_check(folder, idx=None):
                         if (key and digest == key) or (old_hash and digest == old_hash):
                             found = cand
                             break
+            if not found and path and it.get("size"):
+                found = rf_find_portable(idx, path, key, it.get("size", 0), old_hash, folder)
         if not found:
             changes.append({"key": key, "kind": "missing", "path": path,
                             "arch": it.get("arch", "")})
@@ -1289,9 +1413,49 @@ def rf_ledger_sync(folder, idx=None):
         else:
             it["status"] = "missing"
             applied.append("外部源文件不存在：%s（附件副本保留，链接不受影响）" %
-                           it.get("path", ""))
+                           rf_resolve_path(it.get("path", "")))
     rf_ledger_save(folder, ledger)
     return ledger, changes, applied
+
+
+def rf_force_reset(folder, fname, row):
+    """以台账登记的当前外部源文件为准，强制覆盖附件副本并刷新台账与历史。
+
+    返回 dict：ok / message / arch / path / hash。外部源文件不存在时不改动副本。
+    """
+    ledger = rf_ledger_load(folder)
+    arch = os.path.basename(str(row.get("attach") or "").strip())
+    item = None
+    for it in ledger.get("items", []):
+        if os.path.basename(str(it.get("arch") or "")) == arch:
+            item = it
+            break
+    if item is None:
+        return {"ok": False, "message": "台账中未找到该附件的源文件记录"}
+    src = rf_resolve_path(item.get("path", ""))
+    if not src or not os.path.isfile(src):
+        return {"ok": False,
+                "message": "外部源文件不存在：%s\n附件副本已保留，未做任何改动。" % (src or "未登记")}
+    dst = os.path.join(folder, ARCHIVE_DIR, arch)
+    if not os.path.isfile(dst):
+        return {"ok": False, "message": "附件副本不存在：%s" % dst}
+    digest, size, mtime = rf_file_sig(src)
+    if not digest:
+        return {"ok": False, "message": "无法读取外部源文件 hash"}
+    tmp = dst + ".reset.tmp"
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+    now = time.strftime("%Y-%m-%dT%H:%M:%S")
+    item.update(path=src, hash=digest, key=digest, size=size, mtime=mtime,
+                synced=now, status="active")
+    rf_ledger_save(folder, ledger)
+    history = os.path.join(folder, ARCHIVE_DIR, "_history")
+    os.makedirs(history, exist_ok=True)
+    ref = item.get("refs", ["—"])[0] if item.get("refs") else (fname or "—")
+    rf_history_append(history, "强制重置", ref, src, digest, folder)
+    return {"ok": True, "arch": arch, "path": src, "hash": digest,
+            "message": "已用外部源文件覆盖附件副本：\n%s\n\n附件：%s\nhash：%s" %
+                       (src, dst, digest)}
 
 
 def rf_ledger_row_status(folder, row, changes=None):
@@ -1350,7 +1514,8 @@ def rf_ledger_register(folder, collect_result, idx=None):
             key = digest
         it = None
         for existing in ledger["items"]:
-            if os.path.normcase(os.path.abspath(existing.get("path", ""))) == os.path.normcase(os.path.abspath(src)):
+            if os.path.normcase(os.path.abspath(rf_resolve_path(existing.get("path", "")))) == \
+               os.path.normcase(os.path.abspath(src)):
                 it = existing
                 break
         if it is None:
@@ -2202,7 +2367,7 @@ class RefilingApp:
         if state == "invalid":
             return row.get("status", "格式异常 · 跳过")
         if state == "archived":
-            return "已在归集目录 · 不重复复制"
+            return row.get("ledger_verdict") or "已在归集目录 · 不重复复制"
         if state == "lan":
             return "局域网 · 仅复制" if row.get("check") else "局域网 · 当前不可访问"
         if state == "broken":
@@ -2233,6 +2398,13 @@ class RefilingApp:
         if state == "invalid":
             return "格式异常"
         if state == "archived":
+            verdict = row.get("ledger_verdict") or ""
+            if verdict.startswith("外部内容已更新"):
+                return "已同步"
+            if verdict.startswith("外部源文件已改名"):
+                return "已改名"
+            if verdict.startswith("外部源文件已删除"):
+                return "外部已删"
             return "已归档"
         if state == "lan":
             return "局域网"
@@ -2278,11 +2450,169 @@ class RefilingApp:
         if tree is None:
             return
         item = self._summary_items.get(tree.identify_row(event.y))
-        if item and item[1]["state"] in ("broken", "renamed"):
-            row = item[1]
+        if not item:
+            return
+        row = item[1]
+        if row["state"] in ("broken", "renamed"):
             origin = row.get("origin") or ""
             prefill = origin if os.path.isfile(origin) else None
             self.open_repair_dialog(item[0], row, prefill)
+        else:
+            self.open_link_detail(item[0], row)
+
+    def _detail_info(self, fname, row):
+        """汇总一条链接的台账源文件、外部源文件、附件副本三方信息。"""
+        scan_root = getattr(self, "_scan_folder", "")
+        item = None
+        if scan_root:
+            try:
+                item = rf_ledger_find_by_arch(scan_root, row.get("attach"), fname)
+            except Exception:
+                item = None
+        src = rf_resolve_path((item or {}).get("path") or row.get("origin") or "")
+        reg_hash = (item or {}).get("hash") or row.get("ledger_hash") or ""
+        attach = os.path.basename(str(row.get("attach") or "").strip())
+        arc = os.path.join(scan_root, ARCHIVE_DIR, attach) if scan_root and attach else ""
+
+        def sha(p):
+            if p and os.path.isfile(p):
+                try:
+                    return rf_sha256(p)
+                except OSError:
+                    return ""
+            return ""
+
+        return {"src": src, "reg_hash": reg_hash, "arc": arc,
+                "src_hash": sha(src), "arc_hash": sha(arc),
+                "src_exists": bool(src and os.path.isfile(src)),
+                "arc_exists": bool(arc and os.path.isfile(arc))}
+
+    def open_link_detail(self, fname, row):
+        """非断链行双击：看 hash / 跳源文件 / 打开附件副本 / 强制重置。"""
+        if getattr(self, "_detail_win", None) is not None:
+            try:
+                self._detail_win.lift()
+                self._detail_win.focus_force()
+                return
+            except tk.TclError:
+                self._detail_win = None
+        info = self._detail_info(fname, row)
+        win = tk.Toplevel(self.root)
+        win.title("链接详情")
+        win.configure(bg=self.BG)
+        win.transient(self.root)
+        win.resizable(False, False)
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.bind("<Destroy>", self._on_detail_destroyed, add="+")
+        self._detail_win = win
+
+        head = tk.Frame(win, bg=self.BG)
+        head.pack(fill="x", padx=16, pady=(12, 6))
+        tk.Label(head, text="链接详情", bg=self.BG, fg=self.TXT,
+                 font=(self.FONT, 12, "bold")).pack(anchor="w")
+        tk.Label(head, text="%s · %s" % (fname, row["src"]), bg=self.BG,
+                 fg=self.TXT_DIM, font=self._note_font()).pack(anchor="w", pady=(2, 0))
+
+        sec = tk.Frame(win, bg=self.SURFACE, highlightbackground="#D5D5D5",
+                       highlightthickness=1)
+        sec.pack(fill="x", padx=16, pady=(0, 8))
+        same = info["src_hash"] and info["src_hash"] == info["reg_hash"]
+
+        def short(h):
+            return (h[:16] + "…") if h else "无"
+
+        lines = [
+            ("源文件", (os.path.basename(info["src"]) if info["src"] else "未登记") +
+             ("" if info["src_exists"] else "  （已不存在）")),
+            ("源文件夹", os.path.dirname(info["src"]) if info["src"] else "—"),
+            ("登记 hash", short(info["reg_hash"])),
+            ("外部当前 hash", short(info["src_hash"]) +
+             ("  · 一致" if same else ("  · 已变化" if info["src_hash"] else ""))),
+            ("附件副本", (os.path.basename(info["arc"]) if info["arc"] else "—") +
+             ("" if info["arc_exists"] else "  （不存在）")),
+            ("副本 hash", short(info["arc_hash"])),
+        ]
+        for k, v in lines:
+            line = tk.Frame(sec, bg=self.SURFACE)
+            line.pack(fill="x", padx=10, pady=2)
+            tk.Label(line, text=k, bg=self.SURFACE, fg=self.TXT_DIM, width=14,
+                     anchor="w", font=self._note_font()).pack(side="left")
+            tk.Label(line, text=v, bg=self.SURFACE, fg=self.TXT, anchor="w",
+                     font=self._note_font()).pack(side="left")
+
+        foot = tk.Frame(win, bg=self.BG)
+        foot.pack(fill="x", padx=16, pady=(2, 12))
+        self._outline_btn(foot, "跳转源文件", lambda: self._detail_jump(info)).pack(side="left")
+        self._outline_btn(foot, "打开附件副本", lambda: self._detail_open_arc(info)).pack(
+            side="left", padx=6)
+        self._outline_btn(foot, "关闭", win.destroy).pack(side="right")
+        self._accent_btn(foot, "强制重置",
+                         lambda: self._confirm_force_reset(fname, row, info, win)).pack(
+                             side="right", padx=(0, 8))
+
+        tk.Label(win, text="强制重置：按外部源文件当前内容覆盖附件副本，并更新登记 hash 与历史记录",
+                 bg=self.BG, fg=self.TXT_DIM, font=self._note_font()).pack(
+                     fill="x", padx=16, pady=(0, 10))
+
+        win.update_idletasks()
+        w, h = max(620, win.winfo_reqwidth()), win.winfo_reqheight()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - h) // 3
+        win.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        win.grab_set()
+        win.focus_force()
+
+    def _on_detail_destroyed(self, event):
+        if event.widget is getattr(self, "_detail_win", None):
+            self._detail_win = None
+
+    def _detail_jump(self, info):
+        target = info["src"] if info["src_exists"] else os.path.dirname(info["src"])
+        if not target or not os.path.exists(target):
+            messagebox.showinfo(APP_NAME, "外部源文件不存在，无法跳转。", parent=self._detail_win)
+            return
+        os.startfile(target if os.path.isdir(target) else os.path.dirname(target))
+        self.log("[跳转源文件] " + info["src"])
+
+    def _detail_open_arc(self, info):
+        if not info["arc_exists"]:
+            messagebox.showinfo(APP_NAME, "附件副本不存在。", parent=self._detail_win)
+            return
+        os.startfile(info["arc"])
+        self.log("[打开附件副本] " + info["arc"])
+
+    def _confirm_force_reset(self, fname, row, info, win):
+        if not info["src_exists"]:
+            messagebox.showinfo(APP_NAME,
+                                "外部源文件不存在，无法强制重置。\n附件副本已保留，不受影响。",
+                                parent=win)
+            return
+        ok = messagebox.askokcancel(
+            APP_NAME,
+            "强制重置会用外部源文件当前内容覆盖附件副本：\n\n"
+            "源文件：%s\n附件副本：%s\n\n"
+            "覆盖后登记 hash 与历史记录一并更新。确定继续？" %
+            (info["src"], info["arc"]), parent=win)
+        if not ok:
+            return
+        scan_root = getattr(self, "_scan_folder", "")
+        try:
+            result = rf_force_reset(scan_root, fname, row)
+        except Exception as exc:
+            self.log("[强制重置] 失败：" + str(exc))
+            messagebox.showerror(APP_NAME, "强制重置失败：\n" + str(exc), parent=win)
+            return
+        if not result["ok"]:
+            messagebox.showinfo(APP_NAME, result["message"], parent=win)
+            return
+        row["ledger_verdict"] = "已归档 · 外部源文件一致"
+        row["status"] = "已归档 · 外部源文件一致"
+        row["hash"] = result["hash"]
+        self._refresh_after_repair(row)
+        self.log("[强制重置] %s ← %s（hash %s）" %
+                 (result["arch"], result["path"], result["hash"][:16] + "…"))
+        messagebox.showinfo(APP_NAME, result["message"], parent=win)
+        win.destroy()
 
     def _update_stats(self, stats=None):
         if not hasattr(self, "stat_labels"):
@@ -2335,7 +2665,7 @@ class RefilingApp:
                 ledger_item = None
         if ledger_item:
             row["ledger_hash"] = ledger_item.get("hash", "")
-            row["ledger_path"] = ledger_item.get("path", "")
+            row["ledger_path"] = rf_resolve_path(ledger_item.get("path", ""))
         origin_path = row.get("ledger_path") or row.get("origin") or ""
         origin_dir = os.path.dirname(origin_path) or scan_root
         origin_name = os.path.basename(origin_path) if origin_path else row.get("orig_attach", row["attach"])
@@ -2764,6 +3094,7 @@ class RefilingApp:
             return
         self._ledger_changes = changes
         # 把台账比对结论写回清单行：内容变更、改名、外部删除、一致都直接显示
+        # 同时存 verdict 字段，供「处理结果」弹窗的 _summary_action/_short_status 读取
         marked = 0
         for _fname, rows in self.scan_files:
             for row in rows:
@@ -2772,6 +3103,7 @@ class RefilingApp:
                 verdict = rf_ledger_row_status(folder, row, changes)
                 if verdict:
                     row["status"] = verdict[0]
+                    row["ledger_verdict"] = verdict[0]
                     marked += 1
         counts = {}
         for ch in changes:
@@ -3373,7 +3705,13 @@ class RefilingApp:
             return
         if not self._in_column(iid, "#1", event.x):
             return
-        self._jump_to_source(iid)
+        st = self._row_state[iid]
+        row = st["row"]
+        if row["state"] in ("broken", "renamed"):
+            self._jump_to_source(iid)
+        else:
+            fname = tree.item(st["parent"], "values")[0]
+            self.open_link_detail(fname, row)
 
     def _jump_to_source(self, iid):
         tree = self.tree

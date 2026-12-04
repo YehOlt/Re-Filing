@@ -38,7 +38,18 @@ try:
 except ImportError:
     comtypes = auto = None
 
-VERSION = "0.3.3"
+try:
+    import pythoncom
+    import win32com.client
+    from win32com.shell import shell, shellcon
+    COM_AVAILABLE = True
+except ImportError:
+    pythoncom = None
+    win32com = None
+    shell = shellcon = None
+    COM_AVAILABLE = False
+
+VERSION = "0.3.4"
 APP_NAME = "Re-Filing"
 
 # 扫描进度：单例操作，用模块级快照跨后台线程与 UI 轮询传递。
@@ -268,9 +279,155 @@ from xml.sax.saxutils import escape as xml_escape
 
 OFFICE_EXT = {".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm"}
 OLD_EXT = {".doc", ".xls", ".xlsb", ".ppt"}
+# 老格式只读读取：COM ProgID -> 打开方法标记（不另存、不改写原件）。
+# 只读取超链接集合供查看，行统一标为 legacy，不可勾选、不归集。
+LEGACY_READ_PROGID = {
+    ".xls": "Excel.Application",
+    ".xlsb": "Excel.Application",
+    ".doc": "Word.Application",
+}
 SKIP_DIRS = {"_history"}
 ARCHIVE_DIR = "附件"
 COLLECTIBLE = {"ok", "renamed", "lan", "folder"}
+def rf_legacy_hyperlinks(path, prog_id):
+    """只读打开老格式，返回超链接列表 [{cell, disp, raw}]；失败抛异常。"""
+    pythoncom.CoInitialize()
+    app = doc = None
+    opened = False
+    out = []
+    try:
+        app = win32com.client.DispatchEx(prog_id)
+        for attr, val in (("Visible", False), ("DisplayAlerts", False)):
+            try:
+                setattr(app, attr, val)
+            except Exception:
+                pass
+        if prog_id == "Excel.Application":
+            try:
+                app.AskToUpdateLinks = False
+            except Exception:
+                pass
+            doc = app.Workbooks.Open(path, UpdateLinks=0, ReadOnly=True)
+            opened = True
+            for ws in doc.Worksheets:
+                try:
+                    links = ws.Hyperlinks
+                except Exception:
+                    links = []
+                for hl in links:
+                    try:
+                        cell = str(hl.Range.Address or "").replace("$", "")
+                    except Exception:
+                        cell = ""
+                    try:
+                        disp = str(hl.TextToDisplay or "")
+                    except Exception:
+                        disp = ""
+                    try:
+                        raw = str(hl.Address or "")
+                    except Exception:
+                        raw = ""
+                    out.append({"cell": cell, "disp": disp, "raw": raw,
+                                "sheet": ws.Name})
+                # HYPERLINK() 公式不在 Hyperlinks 集合里，直接解析 UsedRange 的公式数组
+                try:
+                    used = ws.UsedRange
+                    first_row, first_col = used.Row, used.Column
+                    grid = used.Formula
+                    if not isinstance(grid, tuple):
+                        grid = ((grid,),)
+                    for ri, row in enumerate(grid):
+                        if not isinstance(row, tuple):
+                            row = (row,)
+                        for ci, value in enumerate(row):
+                            formula = str(value or "")
+                            if "HYPERLINK" not in formula.upper():
+                                continue
+                            paths = re.findall(r'"([^"<>]*)"', formula)
+                            if not paths:
+                                continue
+                            raw = paths[0]
+                            disp = paths[1] if len(paths) > 1 else ""
+                            try:
+                                ref = str(ws.Cells.Item(first_row + ri,
+                                                        first_col + ci).Address or "").replace("$", "")
+                            except Exception:
+                                ref = ""
+                            out.append({"cell": ref, "disp": disp, "raw": raw,
+                                        "sheet": ws.Name})
+                except Exception:
+                    pass
+        else:
+            doc = app.Documents.Open(path, ReadOnly=True, AddToRecentFiles=False)
+            opened = True
+            for hl in doc.Hyperlinks:
+                try:
+                    disp = str(hl.TextToDisplay or "")
+                except Exception:
+                    disp = ""
+                try:
+                    raw = str(hl.Address or "")
+                except Exception:
+                    raw = ""
+                out.append({"cell": "", "disp": disp, "raw": raw, "sheet": "正文"})
+        return out
+    finally:
+        try:
+            if opened and doc is not None:
+                doc.Close(SaveChanges=False)
+        except Exception:
+            pass
+        try:
+            if app is not None:
+                app.Quit()
+        except Exception:
+            pass
+        pythoncom.CoUninitialize()
+
+
+def rf_scan_legacy(path, folder, idx):
+    """老格式只读扫描：读出链接并标记仅查看，不归集、不改写。"""
+    ext = os.path.splitext(path)[1].lower()
+    prog_id = LEGACY_READ_PROGID.get(ext)
+    fname = os.path.basename(path)
+    if not prog_id:
+        return [rf_skip_row(fname, "老格式 · 跳过", path, ext)]
+    if not COM_AVAILABLE:
+        return [rf_skip_row(fname, "老格式 · 跳过（本机缺少 Office 读取组件）", path, ext)]
+    try:
+        links = rf_legacy_hyperlinks(path, prog_id)
+    except Exception:
+        return [rf_skip_row(fname, "老格式 · 读取失败（文件可能已损坏或被占用）", path, ext)]
+    rows = []
+    doc_dir = os.path.dirname(path)
+    for seq, link in enumerate(links, 1):
+        raw = link.get("raw") or ""
+        if not raw:
+            continue
+        resolved = rf_resolve_target(raw, doc_dir,
+                                     lambda p: rf_exists_cached(p, idx, any_path=True))
+        if not resolved:
+            continue
+        local, uri, lan, fragment = resolved
+        disp = link.get("disp") or os.path.basename(local.rstrip("\\/")) or "未命名"
+        sheet = link.get("sheet") or ""
+        cell = link.get("cell") or ""
+        where = (sheet + ("!" + cell if cell else "")) if sheet else "第 %d 处" % seq
+        rows.append(dict(
+            src=where, ref_key="%s#legacy%d" % (fname, seq),
+            sheet=sheet, cell=cell,
+            display=disp, attach=os.path.basename(local.rstrip("\\/")) or "未命名",
+            keep="—", custom="", final="—", refs="—",
+            status="老格式 · 仅查看（不归集）", state="legacy",
+            target="—", check=False, picked=False,
+            path=path, hash="", origin=local, local=local, raw=raw,
+            expr=None, uri=uri, lan=lan, fragment=fragment,
+            rels_part=None, part="", rid=None, disp_anchor=None,
+            found="", kind="legacy",
+        ))
+    if not rows:
+        return [rf_skip_row(fname, "老格式 · 未发现可识别的超链接", path, ext)]
+    return rows
 
 
 # ---------- Excel 占用检测与精确关闭（COM） ----------
@@ -886,7 +1043,7 @@ def rf_scan_folder(folder, scan_sub=True):
         ext = os.path.splitext(fname)[1].lower()
         root_doc = rf_is_root_doc(path, folder)
         if ext in OLD_EXT:
-            rows = [rf_skip_row(fname, "老格式 · 跳过", path, ext)]
+            rows = rf_scan_legacy(path, folder, idx)
         elif not zipfile.is_zipfile(path):
             rows = [rf_skip_row(fname, "格式异常 · 跳过（不是有效的 Office 文件）", path, ext)]
         else:
@@ -5147,6 +5304,23 @@ class RefilingApp:
             self.log("已停止源文件检测（未改动附件）：本次未比对外部源文件，可自行强制重指或忽略。")
         else:
             self._report_ledger_changes(folder, "扫描", changes=state.get("changes"))
+        legacy_files = sorted({f["file"] for f in data
+                               if any(r.get("state") == "legacy" for r in f["rows"])})
+        if legacy_files:
+            self.log("老格式底稿 %d 份，仅列出链接供查看，不归集、不改动原件。" % len(legacy_files))
+            messagebox.showinfo(
+                APP_NAME,
+                "检测到 %d 份老格式底稿（.xls/.xlsb/.doc）：\n%s\n\n"
+                "这些底稿的链接已列出供查看，本次不归集、不改动原件。\n\n"
+                "请回到鼎信诺重新导出底稿，再扫描一次：\n"
+                "1. 系统配置 → 会计报表和实质性底稿：项目默认底稿格式设为 xlsx。\n"
+                "   若未提前设置，第2步保存格式选「Office2007以上」即可。\n"
+                "2. 底稿归档：勾选「保留 Excel 自带公式」，保存格式选「Office2007以上」。\n"
+                "3. 用新导出的底稿替换旧文件后，重新扫描。\n\n"
+                "点「确定」继续查看结果；老格式底稿保持跳过，不处理。"
+                % (len(legacy_files), "\n".join("  · " + n for n in legacy_files[:8]) +
+                   ("\n  · 等 %d 份" % len(legacy_files) if len(legacy_files) > 8 else "")),
+                parent=self.root)
         self._has_result = True
         self.update_status()
         self.show_summary()
@@ -5738,6 +5912,7 @@ class RefilingApp:
         tree.tag_configure("invalid", foreground="#8A8A8A")
         tree.tag_configure("archived", foreground="#8A8A8A")
         tree.tag_configure("subdir", foreground="#8A8A8A")
+        tree.tag_configure("legacy", foreground="#8A8A8A")
         tree.tag_configure("pending", foreground="#C2410C")
         tree.tag_configure("lan", foreground=self.WARN_FG)
 

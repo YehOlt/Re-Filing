@@ -6,7 +6,6 @@
 
 # ---------- 基础工具与 UI 底层 ----------
 import base64
-import copy
 import ctypes
 import hashlib
 import zipfile
@@ -51,9 +50,34 @@ except ImportError:
     shell = shellcon = None
     COM_AVAILABLE = False
 
-VERSION = "0.5.2"
+VERSION = "0.6.0"
 APP_NAME = "Re-Filing"
 _RF_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
+# Win32 桥接：Excel 占用检测与单实例唤起共用
+_OBJID_NATIVEOM = -16
+_IID_IDISPATCH = comtypes.GUID("{00020400-0000-0000-C000-000000000046}") if comtypes else None
+_oleacc = ctypes.windll.oleacc if sys.platform == "win32" else None
+_user32 = ctypes.windll.user32 if sys.platform == "win32" else None
+
+# 单实例唤起：第二个实例广播此消息后静默退出，由首个实例把窗口提到前台。
+_RF_WM_SHOW = 0x0400 + 78
+_GWLP_WNDPROC = -4
+_RF_SHOW_Q = queue.Queue()
+_LRESULT = ctypes.c_ssize_t
+_WNDPROC = ctypes.WINFUNCTYPE(_LRESULT, wintypes.HWND, wintypes.UINT,
+                              wintypes.WPARAM, wintypes.LPARAM)
+if _user32:
+    _user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+    _user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int,
+                                         ctypes.c_ssize_t]
+    _user32.CallWindowProcW.argtypes = [ctypes.c_ssize_t, wintypes.HWND,
+                                        wintypes.UINT, wintypes.WPARAM,
+                                        wintypes.LPARAM]
+    _user32.CallWindowProcW.restype = ctypes.c_ssize_t
+    _user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                     wintypes.WPARAM, wintypes.LPARAM]
 
 # 扫描进度：单例操作，用模块级快照跨后台线程与 UI 轮询传递。
 # 取消只在扫描期间挂 Event；其他调用 hash/遍历的代码不受影响。
@@ -64,8 +88,6 @@ _RF_SCAN_PROGRESS = {"phase": "", "done": 0, "total": 0, "detail": "",
                      "target": "", "reason": "", "indeterminate": False}
 # 手工指定后的补充搜索：独立进度快照，复用后台线程 + after 轮询，不占扫描进度窗
 _RF_SUPP_PROGRESS = {"done": False, "msg": "", "files": 0, "hit": 0, "error": ""}
-# 老格式 COM 读取会话：停止检测时可即时强杀本次新起的 Office 进程
-_RF_LEGACY_STATE = {"pids": set(), "abort": None}
 _RF_CRASH_LOG = os.path.join(tempfile.gettempdir(), "Re-Filing_crash.log")
 _RF_RUN_DIR = os.path.join(os.path.expanduser("~"), "Documents", "Re-Filing")
 _RF_RUN_LOG = os.path.join(_RF_RUN_DIR, "run.log")
@@ -391,20 +413,21 @@ from xml.sax.saxutils import escape as xml_escape
 
 OFFICE_EXT = {".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm"}
 OLD_EXT = {".doc", ".xls", ".xlsb", ".ppt"}
-# 老格式只读读取：COM ProgID -> 打开方法标记（不另存、不改写原件）。
-# 只读取超链接集合供查看，行统一标为 legacy，不可勾选、不归集。
-LEGACY_READ_PROGID = {
-    ".xls": "Excel.Application",
-    ".xlsb": "Excel.Application",
-    ".doc": "Word.Application",
+# 可升级格式：扩展名 -> (目标扩展名, COM ProgID, FileFormat)。
+# 只用于扫描前预检与转换，转换后的文件才进入正常扫描链路。
+UPGRADE_RULES = {
+    ".xls": (".xlsx", "Excel.Application", 51),
+    ".xlsb": (".xlsx", "Excel.Application", 51),
+    ".doc": (".docx", "Word.Application", 16),
 }
 SKIP_DIRS = {"_history"}
 ARCHIVE_DIR = "附件"
 COLLECTIBLE = {"ok", "renamed", "lan", "folder"}
-LEGACY_READ_TIMEOUT = 20  # 单份老格式 COM 读取超时（秒），超时强杀本次进程
-# 老格式只读结果缓存（仅本次进程）：绝对路径 -> (内容 sha256, rows)。
-# 内容未变时直接复用上一轮结果，避免重复起 COM 打开同一份底稿。
-_RF_LEGACY_CACHE = {}
+# 单份转换看门狗：基础超时 + 按源文件体积追加，避免大文件被误杀。
+UPGRADE_TIMEOUT_BASE = 180
+UPGRADE_TIMEOUT_PER_MB = 2
+# 升级会话：转换进程号与停止信号，供停止按钮即时强杀 COM 进程。
+_RF_UPGRADE_STATE = {"pids": set(), "abort": None}
 
 
 def rf_office_exe_name(prog_id):
@@ -438,17 +461,18 @@ def rf_kill_pids(pids):
             pass
 
 
-class _LegacyWatchdog(threading.Thread):
+class _UpgradeWatchdog(threading.Thread):
     """看门狗：超时或用户点停止时强杀本次 COM 进程，解除模态框造成的卡死。"""
 
-    def __init__(self, new_pids, done, aborted=None):
+    def __init__(self, new_pids, done, aborted=None, timeout=UPGRADE_TIMEOUT_BASE):
         super().__init__(daemon=True)
         self.new_pids = set(new_pids)
         self.done = done
         self.aborted = aborted or threading.Event()
+        self.timeout = timeout
 
     def run(self):
-        deadline = time.monotonic() + LEGACY_READ_TIMEOUT
+        deadline = time.monotonic() + self.timeout
         while not self.done.is_set():
             if self.aborted.is_set():
                 rf_kill_pids(self.new_pids)
@@ -456,27 +480,86 @@ class _LegacyWatchdog(threading.Thread):
             if time.monotonic() >= deadline:
                 rf_kill_pids(self.new_pids)
                 return
-            self.aborted.wait(0.1)
-        # done 已置位：正常结束，交给调用方收尾，不误杀
+            self.aborted.wait(0.2)
 
 
-def rf_legacy_hyperlinks(path, prog_id):
-    """只读打开老格式，返回超链接列表 [{cell, disp, raw}]；失败抛异常。"""
+def rf_repair_busy_guard(fn):
+    """同一底稿的修复/重指不并发；重复触发只提示，不重复写文件。"""
+    def wrapper(self, fname, row, path, win, *args, **kwargs):
+        try:
+            doc_path = self._doc_path_for(fname)
+        except Exception:
+            doc_path = None
+        key = os.path.normcase(os.path.abspath(doc_path)) if doc_path else None
+        busy = getattr(self, "_repair_busy", None)
+        if busy is None:
+            busy = self._repair_busy = set()
+        if key and key in busy:
+            rf_notice(win, "正在处理同一份底稿，请稍候再试。", kind="info")
+            return None
+        if key:
+            busy.add(key)
+        try:
+            return fn(self, fname, row, path, win, *args, **kwargs)
+        finally:
+            if key:
+                busy.discard(key)
+    return wrapper
+
+def rf_upgrade_candidates(folder, scan_sub):
+    """扫描前轻量预检：按正式扫描的同一规则数出可升级底稿，不读内容、不起 COM。"""
+    found = []
+    for root, dirs, names in os.walk(folder):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and d != ARCHIVE_DIR]
+        if not scan_sub:
+            dirs[:] = []
+        for n in names:
+            if n.startswith("~$"):
+                continue
+            ext = os.path.splitext(n)[1].lower()
+            if ext in UPGRADE_RULES:
+                found.append(os.path.join(root, n))
+    return sorted(found)
+
+
+def rf_recycle_file(path):
+    """把文件移入回收站（可恢复）；返回 None 表示成功，否则返回错误说明。"""
+    path = os.path.abspath(path)
+    if not os.path.isfile(path):
+        return "文件不存在"
+    if shell is None:
+        return "当前环境不支持回收站"
+    try:
+        flags = shellcon.FOF_ALLOWUNDO | shellcon.FOF_NOCONFIRMATION | shellcon.FOF_SILENT
+        result, aborted = shell.SHFileOperation((
+            0, shellcon.FO_DELETE, path, None, flags, None, None))
+        if result != 0 or aborted:
+            return "移入回收站失败（%s）" % result
+        return None
+    except Exception as e:
+        return "移入回收站失败（%s）" % e
+
+
+def rf_upgrade_one(src, dst, prog_id, file_format, timeout, aborted):
+    """用本机 Office 把一份底稿另存为新格式。返回 (是否成功, 说明)。"""
+    if not COM_AVAILABLE:
+        return False, "本机缺少 Office 组件"
+    src = os.path.abspath(src)
+    dst = os.path.abspath(dst)
+    if os.path.normcase(src) == os.path.normcase(dst):
+        return False, "源与目标相同"
+    done = threading.Event()
+    watchdog = None
+    before_pids = rf_office_pids(rf_office_exe_name(prog_id))
     pythoncom.CoInitialize()
     app = doc = None
     opened = False
-    out = []
-    done = threading.Event()
-    aborted = threading.Event()
-    watchdog = None
-    before_pids = rf_office_pids(rf_office_exe_name(prog_id))
     try:
         app = win32com.client.DispatchEx(prog_id)
-        # 只对本次新起的进程装看门狗，绝不动用户自己开的 Office
         new_pids = rf_office_pids(rf_office_exe_name(prog_id)) - before_pids
-        _RF_LEGACY_STATE.update({"pids": set(new_pids), "abort": aborted})
+        _RF_UPGRADE_STATE.update({"pids": set(new_pids), "abort": aborted})
         if new_pids:
-            watchdog = _LegacyWatchdog(new_pids, done, aborted)
+            watchdog = _UpgradeWatchdog(new_pids, done, aborted, timeout)
             watchdog.start()
         for attr, val in (("Visible", False), ("DisplayAlerts", False)):
             try:
@@ -488,73 +571,23 @@ def rf_legacy_hyperlinks(path, prog_id):
                 app.AskToUpdateLinks = False
             except Exception:
                 pass
-            doc = app.Workbooks.Open(path, UpdateLinks=0, ReadOnly=True)
-            opened = True
-            for ws in doc.Worksheets:
-                try:
-                    links = ws.Hyperlinks
-                except Exception:
-                    links = []
-                for hl in links:
-                    try:
-                        cell = str(hl.Range.Address or "").replace("$", "")
-                    except Exception:
-                        cell = ""
-                    try:
-                        disp = str(hl.TextToDisplay or "")
-                    except Exception:
-                        disp = ""
-                    try:
-                        raw = str(hl.Address or "")
-                    except Exception:
-                        raw = ""
-                    out.append({"cell": cell, "disp": disp, "raw": raw,
-                                "sheet": ws.Name})
-                # HYPERLINK() 公式不在 Hyperlinks 集合里，直接解析 UsedRange 的公式数组
-                try:
-                    used = ws.UsedRange
-                    first_row, first_col = used.Row, used.Column
-                    grid = used.Formula
-                    if not isinstance(grid, tuple):
-                        grid = ((grid,),)
-                    for ri, row in enumerate(grid):
-                        if not isinstance(row, tuple):
-                            row = (row,)
-                        for ci, value in enumerate(row):
-                            formula = str(value or "")
-                            if "HYPERLINK" not in formula.upper():
-                                continue
-                            paths = re.findall(r'"([^"<>]*)"', formula)
-                            if not paths:
-                                continue
-                            raw = paths[0]
-                            disp = paths[1] if len(paths) > 1 else ""
-                            try:
-                                ref = str(ws.Cells.Item(first_row + ri,
-                                                        first_col + ci).Address or "").replace("$", "")
-                            except Exception:
-                                ref = ""
-                            out.append({"cell": ref, "disp": disp, "raw": raw,
-                                        "sheet": ws.Name})
-                except Exception:
-                    pass
+            doc = app.Workbooks.Open(src, UpdateLinks=0, ReadOnly=True)
         else:
-            doc = app.Documents.Open(path, ReadOnly=True, AddToRecentFiles=False)
-            opened = True
-            for hl in doc.Hyperlinks:
-                try:
-                    disp = str(hl.TextToDisplay or "")
-                except Exception:
-                    disp = ""
-                try:
-                    raw = str(hl.Address or "")
-                except Exception:
-                    raw = ""
-                out.append({"cell": "", "disp": disp, "raw": raw, "sheet": "正文"})
-        return out
+            doc = app.Documents.Open(src, ReadOnly=True, AddToRecentFiles=False)
+        opened = True
+        if aborted.is_set():
+            return False, "已停止"
+        doc.SaveAs(dst, FileFormat=file_format)
+        if aborted.is_set():
+            return False, "已停止"
+        if not os.path.isfile(dst) or not zipfile.is_zipfile(dst):
+            return False, "转换结果无效"
+        return True, "ok"
+    except Exception as e:
+        return False, str(e)[:120]
     finally:
-        done.set()  # 正常/异常结束都撤销看门狗，避免误杀
-        _RF_LEGACY_STATE.update({"pids": set(), "abort": None})
+        done.set()
+        _RF_UPGRADE_STATE.update({"pids": set(), "abort": None})
         try:
             if opened and doc is not None:
                 doc.Close(SaveChanges=False)
@@ -566,93 +599,53 @@ def rf_legacy_hyperlinks(path, prog_id):
         except Exception:
             pass
         pythoncom.CoUninitialize()
-        # Quit 可能因模态框失效；补一道：只清本次新起的进程
         try:
             leftover = rf_office_pids(rf_office_exe_name(prog_id)) - before_pids
             if leftover:
                 rf_kill_pids(leftover)
-                # 强杀后句柄可能延迟释放，留一小段缓冲再交还控制权，
-                # 避免紧接着改写同一目录底稿时被 Windows 拒绝替换。
                 time.sleep(0.3)
         except Exception:
             pass
 
 
-def rf_scan_legacy(path, folder, idx):
-    """老格式只读扫描：读出链接并标记仅查看，不归集、不改写。"""
-    ext = os.path.splitext(path)[1].lower()
-    prog_id = LEGACY_READ_PROGID.get(ext)
-    fname = os.path.basename(path)
-    if not prog_id:
-        return [rf_skip_row(fname, "老格式 · 跳过", path, ext)]
-    if not COM_AVAILABLE:
-        return [rf_skip_row(fname, "老格式 · 跳过（本机缺少 Office 读取组件）", path, ext)]
-    try:
-        links = rf_legacy_hyperlinks(path, prog_id)
-    except Exception:
-        return [rf_skip_row(fname, "老格式 · 读取失败（文件可能已损坏或被占用）", path, ext)]
-    rows = []
-    doc_dir = os.path.dirname(path)
-    for seq, link in enumerate(links, 1):
-        raw = link.get("raw") or ""
-        if not raw:
+def rf_upgrade_batch(items, progress=None, aborted=None):
+    """逐份升级；同名目标已存在则跳过、不覆盖。返回 [(源, 结果文字, 是否成功)]。"""
+    aborted = aborted or threading.Event()
+    results = []
+    total = len(items)
+    for i, src in enumerate(items, 1):
+        if aborted.is_set():
+            break
+        fname = os.path.basename(src)
+        ext = os.path.splitext(src)[1].lower()
+        new_ext, prog_id, file_format = UPGRADE_RULES[ext]
+        dst = os.path.splitext(src)[0] + new_ext
+        if progress:
+            progress(i, total, fname, "准备升级")
+        if os.path.exists(dst):
+            results.append((src, "同名新格式已存在，跳过（原件保留）", False))
             continue
-        resolved = rf_resolve_target(raw, doc_dir,
-                                     lambda p: rf_exists_cached(p, idx, any_path=True))
-        if not resolved:
-            continue
-        local, uri, lan, fragment = resolved
-        disp = link.get("disp") or os.path.basename(local.rstrip("\\/")) or "未命名"
-        sheet = link.get("sheet") or ""
-        cell = link.get("cell") or ""
-        where = (sheet + ("!" + cell if cell else "")) if sheet else "第 %d 处" % seq
-        rows.append(dict(
-            src=where, ref_key="%s#legacy%d" % (fname, seq),
-            sheet=sheet, cell=cell,
-            display=disp, attach=os.path.basename(local.rstrip("\\/")) or "未命名",
-            keep="—", custom="", final="—", refs="—",
-            status="老格式 · 仅查看（不归集）", state="legacy",
-            target="—", check=False, picked=False,
-            path=path, hash="", origin=local, local=local, raw=raw,
-            expr=None, uri=uri, lan=lan, fragment=fragment,
-            rels_part=None, part="", rid=None, disp_anchor=None,
-            found="", kind="legacy",
-        ))
-    if not rows:
-        return [rf_skip_row(fname, "老格式 · 未发现可识别的超链接", path, ext)]
-    return rows
-
-
-# ---------- Excel 占用检测与精确关闭（COM） ----------
-_OBJID_NATIVEOM = -16
-_IID_IDISPATCH = comtypes.GUID("{00020400-0000-0000-C000-000000000046}") if comtypes else None
-_oleacc = ctypes.windll.oleacc if sys.platform == "win32" else None
-_user32 = ctypes.windll.user32 if sys.platform == "win32" else None
-
-# 单实例唤起：第二个实例广播此消息后静默退出，由首个实例把窗口提到前台。
-_RF_WM_SHOW = 0x0400 + 78
-_GWLP_WNDPROC = -4
-_RF_SHOW_Q = queue.Queue()
-_LRESULT = ctypes.c_ssize_t
-_WNDPROC = ctypes.WINFUNCTYPE(_LRESULT, wintypes.HWND, wintypes.UINT,
-                              wintypes.WPARAM, wintypes.LPARAM)
-if _user32:
-    _user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
-    _user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
-    _user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int,
-                                         ctypes.c_ssize_t]
-    _user32.CallWindowProcW.argtypes = [ctypes.c_ssize_t, wintypes.HWND,
-                                        wintypes.UINT, wintypes.WPARAM,
-                                        wintypes.LPARAM]
-    _user32.CallWindowProcW.restype = ctypes.c_ssize_t
-    _user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
-                                     wintypes.WPARAM, wintypes.LPARAM]
-
-if _oleacc and comtypes:
-    _oleacc.AccessibleObjectFromWindow.argtypes = [
-        wintypes.HWND, wintypes.DWORD, ctypes.POINTER(comtypes.GUID),
-        ctypes.POINTER(ctypes.c_void_p)]
-    _oleacc.AccessibleObjectFromWindow.restype = ctypes.HRESULT
+        size_mb = os.path.getsize(src) / (1024 * 1024) if os.path.isfile(src) else 0
+        timeout = int(UPGRADE_TIMEOUT_BASE + size_mb * UPGRADE_TIMEOUT_PER_MB)
+        if progress:
+            progress(i, total, fname, "正在升级")
+        ok, msg = rf_upgrade_one(src, dst, prog_id, file_format, timeout, aborted)
+        if ok:
+            recycled = rf_recycle_file(src)
+            if recycled is None:
+                results.append((src, "升级成功，原件已移入回收站", True))
+            else:
+                results.append((src, "升级成功，但原件保留（%s）" % recycled, True))
+        else:
+            try:
+                if os.path.isfile(dst):
+                    os.remove(dst)
+            except Exception:
+                pass
+            results.append((src, "升级失败，原件保留（%s）" % msg, False))
+        if progress:
+            progress(i, total, fname, "完成")
+    return results
 
 
 def rf_excel_lock_file(path):
@@ -1363,7 +1356,7 @@ def rf_show_error(parent, action, exc, context=""):
 
 
 # 提示类弹窗配色（与界面主题一致），供自绘提示复用
-_NOTE_LIGHT = {"BG": "#F8FAFC", "TXT": "#111111", "DIM": "#555555", "LINE": "#DDDDDD",
+_NOTE_LIGHT = {"BG": "#FFFFFF", "TXT": "#3E5149", "DIM": "#6B7A72", "LINE": "#E5E9ED",
                "INFO": "#2563EB", "WARN": "#D97706", "ERROR": "#CC2222"}
 
 
@@ -1492,7 +1485,7 @@ def rf_scan_folder(folder, scan_sub=True):
             dirs[:] = []
         for n in names:
             ext = os.path.splitext(n)[1].lower()
-            if ext in OFFICE_EXT or ext in OLD_EXT:
+            if ext in OFFICE_EXT:
                 files.append(os.path.join(root, n))
     rf_scan_tick(phase="建立文件索引", done=0, total=0)
     idx = rf_build_index(folder)
@@ -1504,23 +1497,7 @@ def rf_scan_folder(folder, scan_sub=True):
         rf_scan_tick(phase="解析底稿", done=i, detail=fname, indeterminate=False)
         ext = os.path.splitext(fname)[1].lower()
         root_doc = rf_is_root_doc(path, folder)
-        if ext in OLD_EXT:
-            key = os.path.normcase(os.path.abspath(path))
-            try:
-                digest = rf_sha256(path)
-            except OSError:
-                digest = ""
-            cached = _RF_LEGACY_CACHE.get(key)
-            if cached and digest and cached[0] == digest:
-                _rf_trace("SCAN_LEGACY_CACHE", f=fname, n=len(cached[1]))
-                rows = copy.deepcopy(cached[1])
-            else:
-                _rf_trace("SCAN_LEGACY_READ", f=fname)
-                rows = rf_scan_legacy(path, folder, idx)
-                if digest and rows and not any(
-                        "读取失败" in str(r.get("status") or "") for r in rows):
-                    _RF_LEGACY_CACHE[key] = (digest, copy.deepcopy(rows))
-        elif not zipfile.is_zipfile(path):
+        if not zipfile.is_zipfile(path):
             rows = [rf_skip_row(fname, "格式异常 · 跳过（不是有效的 Office 文件）", path, ext)]
         else:
             try:
@@ -3879,6 +3856,17 @@ def row_tag(row):
     return "pending" if verdict_pending(row) else row.get("state", "ok")
 
 
+def row_needs_action(row):
+    """该行是否需要用户动手：已归档（含待同步/已改名/已移动/外部已删）、
+    已修复、范围外、格式异常、文件夹都不再需要操作；断链与可归集等保留。"""
+    if verdict_pending(row):
+        return True
+    if row.get("repaired"):
+        return False
+    state = row.get("state", "ok")
+    return state not in ("archived", "off", "subdir", "invalid", "folder")
+
+
 def verdict_synced(row):
     """同步完成后把待同步文案换成已同步文案。"""
     text = str(row.get("ledger_verdict", ""))
@@ -4193,15 +4181,15 @@ class RefilingApp:
         return "TkDefaultFont"
 
     def _apply_theme(self):
-        self.BG = "#CECECE"
-        self.SURFACE = "#F8FAFC"
-        self.PANEL = "#DDDDDD"
-        self.LINE = "#DDDDDD"
-        self.BORDER = "#808080"
-        self.HEAD_BG = "#D5DFE9"
+        self.BG = "#E8EDEC"
+        self.SURFACE = "#FFFFFF"
+        self.PANEL = "#EEF1F0"
+        self.LINE = "#E5E9ED"
+        self.BORDER = "#B9C2BE"
+        self.HEAD_BG = "#E4EBE8"
         self.SEL_BG = "#DCE7F5"
-        self.TXT = "#111111"
-        self.TXT_DIM = "#555555"
+        self.TXT = "#3E5149"
+        self.TXT_DIM = "#6B7A72"
         self.DANGER_FG = "#CC2222"
         self.INFO_FG = "#224488"
         self.WARN_FG = "#854F0B"
@@ -4274,7 +4262,7 @@ class RefilingApp:
         f = getattr(self, attr, None)
         if f is None:
             f = tkfont.nametofont("TkDefaultFont").copy()
-            f.configure(family=self.FONT, size=9)
+            f.configure(family=self.FONT, size=10)
             if bold:
                 f.configure(weight="bold")
             setattr(self, attr, f)
@@ -4284,13 +4272,13 @@ class RefilingApp:
         f = getattr(self, "_note_font_cache", None)
         if f is None:
             f = tkfont.nametofont("TkDefaultFont").copy()
-            f.configure(family=self.FONT, size=8)
+            f.configure(family=self.FONT, size=10)
             self._note_font_cache = f
         return f
 
     # ---------- 界面 ----------
     def setup_ui(self):
-        tkfont.nametofont("TkDefaultFont").configure(family=self.FONT, size=9)
+        tkfont.nametofont("TkDefaultFont").configure(family=self.FONT, size=10)
         self._setup_style()
         self._build_titlebar()
         self._build_toolbar()
@@ -4636,8 +4624,11 @@ class RefilingApp:
             if not cv._br_enabled:
                 bg, fg, bd = self.BTN_OFF_BG, self.BTN_OFF_FG, self.BTN_OFF_BD
             elif kind == "accent":
-                bg = self.ACCENT_HOVER if cv._br_hover else self.ACCENT
-                fg, bd = self.ACCENT_FG, bg
+                bg = "#EDF4FF" if cv._br_hover else "#FFFFFF"
+                fg, bd = self.ACCENT, self.ACCENT
+            elif kind == "accent-outline":
+                bg = "#EDF4FF" if cv._br_hover else "#FFFFFF"
+                fg, bd = self.ACCENT, self.ACCENT
             else:
                 bg = self.BTN_HOVER_BG if cv._br_hover else self.BTN_BG
                 fg = self.TXT
@@ -4658,6 +4649,9 @@ class RefilingApp:
 
     def _accent_btn(self, parent, text, command):
         return self._round_button(parent, text, command, "accent", True)
+
+    def _accent_outline_btn(self, parent, text, command):
+        return self._round_button(parent, text, command, "accent-outline", True)
 
     def _label(self, parent, text, fg=None, font=None):
         return tk.Label(parent, text=text, bg=parent.cget("bg"),
@@ -4896,6 +4890,13 @@ class RefilingApp:
         self.summary_demo = tk.Label(s_top, text="等待扫描", bg="#E8F0FE",
                                      fg=self.INFO_FG, font=self._note_font(), padx=6)
         self.summary_demo.pack(side="right")
+        self.pending_only_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            s_top, text="只看待处理", variable=self.pending_only_var,
+            command=self._populate_summary, bg=self.SURFACE, fg=self.TXT_DIM,
+            activebackground=self.SURFACE, selectcolor="#FFFFFF",
+            font=self._note_font(), bd=0, highlightthickness=0,
+            cursor="hand2").pack(side="right", padx=(0, 12))
 
         # 底部说明与入口（先占下，避免被 expand 的表格挤出）
         s_bottom = tk.Frame(self.summary, bg=self.SURFACE)
@@ -4943,7 +4944,8 @@ class RefilingApp:
         self.summary.pack(fill="both", expand=True)
         self.summary_time.configure(text=time.strftime("%Y-%m-%d %H:%M:%S"))
         rows = [r for _f, rs in self.scan_files for r in rs]
-        self.summary_demo.configure(text="真实扫描 · %d 条链接" % len(rows))
+        if not (getattr(self, "pending_only_var", None) and self.pending_only_var.get()):
+            self.summary_demo.configure(text="真实扫描 · %d 条链接" % len(rows))
         self._populate_summary()
         self._update_stats(stats)
 
@@ -5050,16 +5052,22 @@ class RefilingApp:
         for iid in tree.get_children():
             tree.delete(iid)
         self._summary_items = {}
+        only_pending = bool(getattr(self, "pending_only_var", None) and
+                            self.pending_only_var.get())
+        shown = 0
         for fname, rows in self.scan_files:
             for row in rows:
-                if row.get("state") == "legacy":
-                    continue  # 老格式仅作只读查看提醒，不进处理结果表（不可归集）
+                if only_pending and not row_needs_action(row):
+                    continue
                 iid = tree.insert(
                     "", "end",
                     values=("%s · %s" % (fname, row["src"]), row["display"],
                             self._summary_action(row), self._short_status(row)),
                     tags=(row_tag(row),))
                 self._summary_items[iid] = (fname, row)
+                shown += 1
+        if only_pending:
+            self.summary_demo.configure(text="待处理 · %d 条" % shown)
 
     def _on_summary_double_click(self, event):
         tree = self.summary_tree
@@ -5992,8 +6000,8 @@ class RefilingApp:
                 APP_NAME,
                 "从底稿链接中推测出一个疑似工作文件夹：\n\n" + c +
                 "\n\n这只是推测路径，可能不是真正的附件目录。是否用于本次搜索？\n"
-                "（仅本次使用，不会保存设置；若不是实际文件夹，选「否」后在\n"
-                "主界面「补充位置」手工指定真正的文件夹。）",
+                "（勾选只用于本次、不保存；若不是实际文件夹，选「否」后在\n"
+                "主界面「补充位置」手工指定——那里选的会保存到台账，下次扫描继续用。）",
                 parent=self.root)
             chosen = [c] if yes else []
         else:
@@ -6002,10 +6010,35 @@ class RefilingApp:
                 chosen = []
             elif chosen is None:  # 手工指定交给主界面入口
                 chosen = []
+        if chosen is None:  # 点「手工指定」：当场弹目录框并写台账，替换旧位置
+            self._manual_extra_root(folder)
+            return
         chosen = [x for x in (chosen or []) if isinstance(x, str)]
         self._auto_roots = chosen
         self.log("本次扫描的自动候选位置：%s（仅本次使用，不保存）" %
                  ("、".join(chosen) if chosen else "未选择"))
+
+    def _manual_extra_root(self, folder):
+        """扫描前候选框点「手工指定」：弹目录框，写台账替换旧位置。"""
+        start = getattr(self, "extra_root_var", "") or folder
+        if not start or not os.path.isdir(start):
+            start = os.path.expanduser("~")
+        d = filedialog.askdirectory(
+            title="选择当前项目工作文件夹（补充搜索位置）", initialdir=start,
+            parent=self.root)
+        if not d:
+            return
+        d = os.path.normpath(d)
+        if folder and os.path.isdir(folder):
+            roots = rf_extra_roots_save(folder, [d])
+        else:
+            roots = [d] if not rf_is_broad_folder(d) else []
+        if not roots:
+            return
+        self._extra_root = roots
+        self.extra_root_var = d
+        self._refresh_extra_root_link()
+        self.log("补充搜索位置改为：" + d + "（手工指定，替换原位置）")
 
     def _pick_work_folder(self, folder, initial=""):
         """从台账推测工作文件夹并让用户确认；无候选或选「否」则手工指定。
@@ -6057,15 +6090,18 @@ class RefilingApp:
             segments = [
                 ("这些位置从底稿链接与台账的源路径推测，用于找回断链附件，", False),
                 ("建议全勾", True),
-                ("；\n不对或不全，点「手工指定」补充。\n只用于本次搜索，不保存；范围越大越慢。", False),
+                ("；勾选的只用于本次搜索，不保存。\n"
+                 "不对或不全，点「手工指定」另选文件夹——选中的会保存到台账，下次扫描继续用。\n"
+                 "范围越大越慢。", False),
             ]
         else:
             segments = [
                 ("这些位置从底稿链接与台账的源路径推测，用于找回断链附件，", False),
                 ("建议保留", True),
-                ("；\n不对或不全，点「手工指定」补充。", False),
+                ("；选中的只用于本次搜索，不保存。\n"
+                 "不对或不全，点「手工指定」另选——选中的会保存到台账，下次继续用。", False),
             ]
-        hint_box = tk.Text(box, height=3 if multi else 2, bg=self.SURFACE,
+        hint_box = tk.Text(box, height=4 if multi else 3, bg=self.SURFACE,
                            fg=self.TXT_DIM, font=self._note_font(), relief="flat",
                            bd=0, highlightthickness=0, wrap="word", padx=0, pady=0,
                            cursor="arrow")
@@ -6120,6 +6156,74 @@ class RefilingApp:
         self.root.wait_window(dlg)
         return result["value"]
 
+    def _ask_upgrade_before_scan(self, items):
+        """扫描前确认：升级后继续扫描，或跳过。返回 "upgrade" / "skip"。"""
+        dlg = tk.Toplevel(self.root)
+        dlg.title(APP_NAME)
+        dlg.configure(bg="#FFFFFF")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        result = {"value": "upgrade"}
+
+        def finish(v):
+            result["value"] = v
+            dlg.destroy()
+
+        body = tk.Frame(dlg, bg="#FFFFFF")
+        body.pack(fill="both", expand=True, padx=(26, 24), pady=(18, 6))
+
+        head = tk.Frame(body, bg="#FFFFFF")
+        head.pack(fill="x", pady=(0, 16))
+        icon = tk.Canvas(head, width=38, height=38, bg="#FFFFFF", highlightthickness=0)
+        icon.pack(side="left", padx=(0, 12))
+        icon._img = self._aa_round_image(38, 38, 10, "#EAF2FC", "#BFD6F4", master=icon)
+        icon.create_image(19, 19, image=icon._img)
+        icon.create_text(19, 19, text="i", fill="#2F6FBF", font=("Georgia", 18, "italic"))
+        tk.Label(head, text=APP_NAME, bg="#FFFFFF", fg="#3E5149",
+                 font=(self.FONT, 15, "bold"), anchor="w").pack(side="left")
+
+        ink = "#3E5149"
+        body_font = (self.FONT, 11)
+
+        def para(text, gap=(0, 12), indent=0):
+            tk.Label(body, text=text, bg="#FFFFFF", fg=ink, font=body_font,
+                     anchor="w", justify="left", wraplength=560).pack(
+                         fill="x", pady=gap, padx=(indent, 0))
+
+        shown = items[:6]
+        names = "\n".join("· " + os.path.basename(x) for x in shown)
+        if len(items) > len(shown):
+            names += "\n· 等 %d 份" % len(items)
+        para("检测到 %d 份需要升级的底稿：" % len(items), gap=(0, 6))
+        para(names, gap=(0, 16), indent=26)
+        para("可以帮你升级后继续扫描，原件移入回收站。", gap=(0, 20))
+        para("升级是让本机 Office 另存为新格式，不是无损转换：", gap=(0, 8))
+        for txt in ("• 排版可能变化", "• 宏会丢失", "• 公式不重算"):
+            para(txt, gap=(0, 4), indent=26)
+        para("升级后底稿里的超链接照常归集。", gap=(20, 8))
+        para("结果与预期不符时，请回鼎信诺重新导出。", gap=(0, 4))
+
+        bf = tk.Frame(dlg, bg="#FFFFFF")
+        bf.pack(fill="x", padx=(26, 24), pady=(8, 16))
+        tk.Frame(bf, bg="#E5E9ED", height=1).pack(fill="x", pady=(0, 12))
+        bb = tk.Frame(bf, bg="#FFFFFF")
+        bb.pack(side="right")
+        self._outline_btn(bb, "跳过", lambda: finish("skip")).pack(side="left", padx=(0, 8))
+        self._accent_outline_btn(bb, "升级并删除原件", lambda: finish("upgrade")).pack(side="left")
+
+        dlg.bind("<Return>", lambda _e: finish("upgrade"))
+        dlg.bind("<Escape>", lambda _e: finish("skip"))
+        dlg.protocol("WM_DELETE_WINDOW", lambda: finish("skip"))
+        dlg.update_idletasks()
+        w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - h) // 3
+        dlg.geometry("%dx%d+%d+%d" % (w, h, max(0, x), max(0, y)))
+        dlg.grab_set()
+        dlg.focus_force()
+        self.root.wait_window(dlg)
+        return result["value"]
+
     def pick_extra_root(self):
         """主界面「补充位置」入口。
 
@@ -6142,7 +6246,8 @@ class RefilingApp:
                     APP_NAME,
                     "从台账或底稿链接中推测出一个疑似工作文件夹：\n\n" + c +
                     "\n\n这只是推测路径，可能不是真正的附件目录。是否用于本次搜索？\n"
-                    "（仅本次使用，不会保存设置；若不是实际文件夹，选「否」后手工指定。）",
+                    "（勾选只用于本次、不保存；若不是实际文件夹，选「否」后手工指定，"
+                    "选中的会保存到台账，下次扫描继续用。）",
                     parent=self.root)
                 if yes:
                     self._auto_roots = [c]
@@ -6248,6 +6353,22 @@ class RefilingApp:
         self._scan_stopping = False
         self.log("底稿文件夹：" + folder)
         self._offer_work_folder_before_scan(folder)
+        # 扫描前预检：只数文件名，不读内容、不起 COM
+        self._upgrade_items = []
+        try:
+            candidates = rf_upgrade_candidates(folder, self.subdir_var.get())
+        except Exception:
+            candidates = []
+        if candidates:
+            choice = self._ask_upgrade_before_scan(candidates)
+            if choice == "upgrade":
+                self._upgrade_items = candidates
+                self.log("需要升级的底稿 %d 份：开始升级，完成后继续扫描。" % len(candidates))
+            else:
+                self.log("已跳过 %d 份需要升级的底稿（本次不读取、不进清单）：%s"
+                         % (len(candidates),
+                            "、".join(os.path.basename(x) for x in candidates[:8]) +
+                            (" 等" if len(candidates) > 8 else "")))
         # 本次搜索根 = 自动候选（默认全勾，不写台账） + 台账手工那一个，去重
         auto = [x for x in (getattr(self, "_auto_roots", []) or []) if os.path.isdir(x)]
         manual = rf_extra_roots_load(folder)
@@ -6273,6 +6394,26 @@ class RefilingApp:
         def worker():
             _rf_trace("SCAN_WORKER_BEGIN", d=folder)
             try:
+                upgrade_items = list(self._upgrade_items)
+                if upgrade_items:
+                    rf_scan_tick(phase="升级底稿格式", done=0, total=len(upgrade_items),
+                                 detail="准备升级", indeterminate=False)
+                    abort = threading.Event()
+                    _RF_SCAN["upgrade_abort"] = abort
+
+                    def progress(i, total, fname, step):
+                        rf_scan_tick(phase="升级底稿格式", done=i - 1, total=total,
+                                     detail="%s · %s" % (step, fname),
+                                     indeterminate=False)
+
+                    results = rf_upgrade_batch(upgrade_items, progress, abort)
+                    for src, msg, ok in results:
+                        self.log("[升级] %s：%s" % (os.path.basename(src), msg))
+                    failed = sum(1 for _s, _m, ok in results if not ok)
+                    self.log("升级结束：成功 %d 份，跳过或失败 %d 份。"
+                             % (len(results) - failed, failed))
+                    if cancel.is_set():
+                        raise RFScanCancelled()
                 _rf_trace("SCAN_STEP", s="rf_scan_folder")
                 data = rf_scan_folder(folder, scan_sub)
                 _RF_SCAN["data"] = data
@@ -6441,10 +6582,13 @@ class RefilingApp:
         cancel = _RF_SCAN.get("cancel")
         if cancel is not None:
             cancel.set()
-        # 老格式 COM 可能正卡在模态框：立刻让看门狗强杀本次进程，不必等 20 秒
-        aborted = _RF_LEGACY_STATE.get("abort")
+        # 升级 COM 可能正卡在模态框：立刻让看门狗强杀本次进程
+        aborted = _RF_UPGRADE_STATE.get("abort")
         if aborted is not None:
             aborted.set()
+        upgrade_abort = _RF_SCAN.get("upgrade_abort")
+        if upgrade_abort is not None:
+            upgrade_abort.set()
         # 扫描可能刚好在点击瞬间结束并销毁进度窗；控件已失效时只记录请求即可。
         try:
             btn = getattr(self, "_scan_stop_btn", None)
@@ -6756,20 +6900,6 @@ class RefilingApp:
             self.log("已停止源文件检测（未改动附件）：本次未比对外部源文件，可自行强制重指或忽略。")
         else:
             self._report_ledger_changes(folder, "扫描", changes=state.get("changes"))
-        legacy_files = sorted({f["file"] for f in data
-                               if any(r.get("state") == "legacy" for r in f["rows"])})
-        if legacy_files:
-            self.log("老格式底稿 %d 份，仅列出链接供查看，不归集、不改动原件。" % len(legacy_files))
-            rf_notice(self.root, "检测到 %d 份老格式底稿（.xls/.xlsb/.doc）：\n%s\n\n"
-                "这些底稿的链接已列出供查看，本次不归集、不改动原件。\n\n"
-                "请回到鼎信诺重新导出底稿，再扫描一次：\n"
-                "1. 系统配置 → 会计报表和实质性底稿：项目默认底稿格式设为 xlsx。\n"
-                "   若未提前设置，第2步保存格式选「Office2007以上」即可。\n"
-                "2. 底稿归档：勾选「保留 Excel 自带公式」，保存格式选「Office2007以上」。\n"
-                "3. 用新导出的底稿替换旧文件后，重新扫描。\n\n"
-                "点「确定」继续查看结果；老格式底稿保持跳过，不处理。"
-                % (len(legacy_files), "\n".join("  · " + n for n in legacy_files[:8]) +
-                   ("\n  · 等 %d 份" % len(legacy_files) if len(legacy_files) > 8 else "")), kind="info")
         # 断链缺口弹窗（逐条列出底稿·单元格→文件名，跳过/手工指定）
         self._offer_missing_source_supplement(state)
         self._has_result = True
@@ -7453,7 +7583,6 @@ class RefilingApp:
         tree.tag_configure("invalid", foreground="#8A8A8A")
         tree.tag_configure("archived", foreground="#8A8A8A")
         tree.tag_configure("subdir", foreground="#8A8A8A")
-        tree.tag_configure("legacy", foreground="#8A8A8A")
         tree.tag_configure("pending", foreground="#C2410C")
         tree.tag_configure("lan", foreground=self.WARN_FG)
 
@@ -8036,7 +8165,7 @@ class RefilingApp:
                  foreground="#8a6d00", font=("Consolas", 9)).pack(anchor="w", pady=(8, 0))
         ttk.Label(page, text="请先保存并关闭这些工作簿；也可点「直接关闭」由程序关闭（未保存的修改会丢失）。",
                   wraplength=430, justify="left").pack(anchor="w", pady=(8, 0))
-        status = tk.Label(page, anchor="w", font=("Consolas", 9), foreground="#555555")
+        status = tk.Label(page, anchor="w", font=("Consolas", 10), foreground="#6B7A72")
         status.pack(anchor="w", fill="x", pady=(10, 2))
 
         def finish(value):

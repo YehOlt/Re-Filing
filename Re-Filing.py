@@ -36,7 +36,7 @@ try:
 except ImportError:
     comtypes = auto = None
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 APP_NAME = "Re-Filing"
 
 # 发布页地址（工具栏「发布页」入口）。换仓库只改这一处。
@@ -552,11 +552,16 @@ def rf_resolve_target(raw, doc_dir, exists=None):
 
 
 def rf_in_archive(path, root):
+    # 只认底稿根目录下那一个归档夹；外部路径里恰好有同名「附件」目录不算，
+    # 否则 OneDrive\附件 这类链接会被误判成"已归档、不重复复制"。
+    if not rf_under_root(path, root):
+        return False
     try:
         rel = os.path.relpath(path, root)
     except ValueError:
         return False
-    return ARCHIVE_DIR in rel.split(os.sep)
+    parts = rel.split(os.sep)
+    return bool(parts) and parts[0] == ARCHIVE_DIR
 
 
 def rf_under_root(path, root):
@@ -2304,7 +2309,7 @@ class RefilingApp:
 
         self.scan_files = []
 
-        self.log_visible = False
+        self.log_visible = True
         self.preview_window = None
         self._repair_win = None
         self._same_source_policy = None
@@ -3725,7 +3730,8 @@ class RefilingApp:
         self.log_header = tk.Frame(self.log_panel, bg=self.BG, cursor="hand2")
         self.log_header.pack(fill="x", side="top")
         tk.Frame(self.log_header, bg=self.LINE, height=1).pack(fill="x", side="top")
-        self.log_arrow = tk.Label(self.log_header, text="\u25b8  处理日志",
+        self.log_arrow = tk.Label(self.log_header,
+                                  text=("\u25be  处理日志" if self.log_visible else "\u25b8  处理日志"),
                                   bg=self.BG, fg=self.TXT_DIM, anchor="w", cursor="hand2")
         self.log_arrow.pack(side="left", padx=10, pady=3)
         for w in (self.log_header, self.log_arrow):
@@ -3736,6 +3742,8 @@ class RefilingApp:
                                                   bg=self.SURFACE, fg=self.TXT,
                                                   font=(self.FONT, 9))
         self.log_text.pack(fill="both", expand=True, padx=8, pady=(4, 6))
+        if self.log_visible:
+            self.log_body.pack(fill="x", side="top")
 
     def toggle_log(self):
         if self.log_visible:
@@ -5040,13 +5048,22 @@ class RefilingApp:
                 for (fname, idx), upd in result["updates"].items():
                     for f in data:
                         if f["file"] == fname and idx < len(f["rows"]):
-                            f["rows"][idx]["status"] = upd["status"]
-                for fname, rows in self.scan_files:
-                    for f in data:
-                        if f["file"] == fname:
-                            for i, rr in enumerate(f["rows"]):
-                                if i < len(rows):
-                                    rows[i]["status"] = rr["status"]
+                            row = f["rows"][idx]
+                            row["state"] = "archived"
+                            row["attach"] = upd["arch"]
+                            row["target"] = "附件\\" + upd["arch"]
+                            row["ledger_verdict"] = "已归档 · 外部源文件一致"
+                            row["status"] = "已归档 · 外部源文件一致"
+                            row["check"] = False
+                    for sfn, srows in self.scan_files:
+                        if sfn == fname and idx < len(srows):
+                            srow = srows[idx]
+                            srow["state"] = "archived"
+                            srow["attach"] = upd["arch"]
+                            srow["target"] = "附件\\" + upd["arch"]
+                            srow["ledger_verdict"] = "已归档 · 外部源文件一致"
+                            srow["status"] = "已归档 · 外部源文件一致"
+                            srow["check"] = False
                 self.log("附件目录：" + result["attach"])
                 self.log("留痕目录：" + result["history"])
             else:

@@ -38,7 +38,7 @@ try:
 except ImportError:
     comtypes = auto = None
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 APP_NAME = "Re-Filing"
 
 # 扫描进度：单例操作，用模块级快照跨后台线程与 UI 轮询传递。
@@ -710,19 +710,17 @@ def rf_walk_files(roots, include_archive=False):
 
 def rf_build_index(root, include_archive=True):
     """整次扫描只遍历一次所选文件夹，后续断链查找全部走这里的缓存。"""
-    idx = {"all": [], "by_name": {}, "baselines": {}, "hashes": {}, "exists": {}}
+    idx = {"all": [], "by_name": {}, "digests": {}, "hashes": {}, "exists": {}}
+    oplog = os.path.join(root or "", ARCHIVE_DIR, "_history", OPLOG_FILE)
+    if os.path.isfile(oplog):
+        try:
+            with open(oplog, encoding="utf-8-sig") as f:
+                idx["digests"] = rf_digest_map_from_oplog(f.read())
+        except (OSError, ValueError):
+            pass
     for full in rf_walk_files([root], include_archive=include_archive):
         idx["all"].append(full)
         idx["by_name"].setdefault(os.path.basename(full).lower(), []).append(full)
-        if os.path.basename(full) == "_attachlink_baseline.csv":
-            try:
-                with open(full, encoding="utf-8-sig") as f:
-                    for line in f:
-                        parts = line.rstrip("\r\n").split("|")
-                        if len(parts) >= 2 and parts[1].strip():
-                            idx["baselines"][parts[0].strip()] = parts[1].strip()
-            except OSError:
-                pass
     return idx
 
 
@@ -934,7 +932,7 @@ def rf_scan_one(path, root_folder, index=None):
     rows = []
     doc_dir = os.path.dirname(path)
     idx = index if index is not None else rf_build_index(root_folder)
-    baselines = idx["baselines"]
+    digests = idx["digests"]
     with zipfile.ZipFile(path) as z:
         target_map = rf_rels_target_map(z)
         sheet_map = rf_sheet_name_map(z)
@@ -986,7 +984,7 @@ def rf_scan_one(path, root_folder, index=None):
                     if not found:
                         status = "局域网 · 当前不可访问"
                 else:
-                    digest = baselines.get(os.path.basename(local), "")
+                    digest = digests.get(os.path.basename(local).lower(), "")
                     found = rf_find_by_index(idx, os.path.basename(local), digest)
                     if found and rf_under_root(found, root_folder) and os.path.splitext(found)[1].lower() in OFFICE_EXT | OLD_EXT:
                         state = "off"
@@ -1225,6 +1223,20 @@ def rf_history_records(oplog_text):
     return out
 
 
+def rf_digest_map_from_oplog(oplog_text):
+    """流水 → {附件小写名: 最近一条的 new 哈希}，改名旧名也指向同一哈希。"""
+    out = {}
+    for rec in rf_history_records(oplog_text):
+        digest = str(rec.get("new") or "").strip().lower()
+        if not digest:
+            continue
+        raw = re.sub(r"（[^）]*）\s*$", "", str(rec.get("arch") or "").strip())
+        for name in (x.strip().lower() for x in raw.split("→") if x.strip()):
+            if name:
+                out[name] = digest
+    return out
+
+
 def rf_history_when(rec):
     m = re.match(r"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})",
                  str(rec.get("at", "")))
@@ -1336,6 +1348,139 @@ def rf_history_raw(oplog_text):
             lines.append("　备注：%s" % note)
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
+
+
+def rf_verify_records(oplog_text):
+    """把流水压成「附件小写名 → 最近一条记录」，改名前的记录并入新名。"""
+    latest = {}
+    alias = {}
+    for rec in rf_history_records(oplog_text):
+        raw = re.sub(r"（[^）]*）\s*$", "", str(rec.get("arch") or "").strip())
+        parts = [x.strip() for x in raw.split("→") if x.strip()]
+        if not parts:
+            continue
+        new_key = parts[-1].lower()
+        if len(parts) > 1:
+            old_key = parts[0].lower()
+            if old_key and old_key != new_key:
+                alias[old_key] = new_key
+                if old_key in latest:
+                    latest[new_key] = latest.pop(old_key)
+        key = new_key
+        seen = set()
+        while key in alias and key not in seen:
+            seen.add(key)
+            key = alias[key]
+        if key:
+            latest[key] = rec
+    return latest
+
+
+def rf_verify_attach_files(folder):
+    """附件夹下所有文件的小写名 → 路径，跳过 _history。"""
+    out = {}
+    attach = os.path.join(folder or "", ARCHIVE_DIR)
+    if not os.path.isdir(attach):
+        return out
+    for r, dirs, names in os.walk(attach):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for n in names:
+            out.setdefault(n.lower(), os.path.join(r, n))
+    return out
+
+
+def rf_history_verify(folder, oplog_text):
+    """核对流水中记录的 new 哈希与附件夹实际文件哈希，返回逐附件结果。"""
+    latest = rf_verify_records(oplog_text)
+    files = rf_verify_attach_files(folder)
+    rows = []
+    for key, rec in latest.items():
+        display = rf_log_arch_key(rec.get("arch_text") or rec.get("arch") or "") or key
+        rec_hash = str(rec.get("new") or "").strip().lower()
+        text_key = rf_log_arch_key(rec.get("arch_text") or "").lower()
+        path = files.get(key) or files.get(text_key) or ""
+        actual = ""
+        if path:
+            try:
+                actual = rf_sha256(path)
+            except OSError:
+                actual = ""
+        if not rec_hash:
+            status = "无哈希记录"
+        elif not path:
+            status = "缺失"
+        elif not actual:
+            status = "读取失败"
+        elif actual == rec_hash:
+            status = "一致"
+        else:
+            status = "不一致"
+        rows.append({"arch": display, "status": status, "ver": rec.get("ver", ""),
+                     "recorded": rec_hash, "actual": actual, "path": path,
+                     "at": str(rec.get("at") or ""), "cell": str(rec.get("cell") or ""),
+                     "src": str(rec.get("src") or ""), "tool": str(rec.get("tool") or "")})
+    known = {r["path"].lower() for r in rows if r["path"]} | set(latest)
+    for key, path in files.items():
+        if key in known:
+            continue
+        try:
+            actual = rf_sha256(path)
+        except OSError:
+            actual = ""
+        rows.append({"arch": os.path.basename(path), "status": "无记录", "ver": "",
+                     "recorded": "", "actual": actual, "path": path,
+                     "at": "", "cell": "", "src": "", "tool": ""})
+    order = {"不一致": 0, "缺失": 1, "读取失败": 2, "无哈希记录": 3, "一致": 4, "无记录": 5}
+    rows.sort(key=lambda r: (order.get(r["status"], 9), r["arch"].lower()))
+    return rows
+
+
+def rf_verify_advice(status):
+    if status != "不一致":
+        return ""
+    return ("处理建议：附件副本与归档记录不符，说明附件夹内的文件被直接替换过。"
+            "程序不在此处修复，请按原有流程处理："
+            "改动若有意，先落到源文件，扫描后勾选「归集勾选」重同步；"
+            "来源不明或改错了，用「强制重指」或「改选源文件」重指到正确文件。"
+            "处理完成前该项会一直显示不一致。")
+
+
+def rf_verify_report_text(folder, rows, when=None):
+    """把 hash核验 结果渲染成可留证的纯文本报告：哈希一律完整 64 位，不截断。"""
+    at = when or time.strftime("%Y-%m-%dT%H:%M:%S")
+    counts = {}
+    for row in rows:
+        counts[row["status"]] = counts.get(row["status"], 0) + 1
+    lines = [
+        "Re-Filing hash 核验报告",
+        "生成时间：%s" % at.replace("T", " "),
+        "工具版本：Re-Filing v%s" % VERSION,
+        "底稿文件夹：%s" % (folder or ""),
+        "核验口径：归档操作流水（auditlog.jsonl）记录的 new 哈希 vs 附件夹内实际文件哈希",
+        "汇总：共 %d 项；不一致 %d / 缺失 %d / 一致 %d / 其他 %d" % (
+            len(rows), counts.get("不一致", 0), counts.get("缺失", 0),
+            counts.get("一致", 0),
+            len(rows) - counts.get("不一致", 0) - counts.get("缺失", 0)
+            - counts.get("一致", 0)),
+        "",
+    ]
+    for row in rows:
+        lines.append("%s [%s] %s" % ("-" * 40, row["status"], row["arch"]))
+        advice = rf_verify_advice(row["status"])
+        if advice:
+            lines.append("  " + advice)
+        lines.extend([
+            "  归档版本：%s" % (("v%s" % row["ver"]) if row["ver"] not in ("", None) else "未记录"),
+            "  记录哈希（流水 new）：%s" % (row["recorded"] or "（空）"),
+            "  实际哈希（附件文件）：%s" % (row["actual"] or "（空）"),
+            "  文件路径：%s" % (row["path"] or "（附件夹未找到）"),
+            "  流水时间：%s" % row["at"].replace("T", " "),
+            "  底稿位置：%s" % (row["cell"] or "（未记录）"),
+            "  源文件：%s" % (row["src"] or "（未记录）"),
+            "  写入工具：%s" % (row["tool"] or "（未标注）"),
+            "",
+        ])
+    return "\r\n".join(lines)
 
 
 # ---------- 发布页与更新检查 ----------
@@ -1474,6 +1619,60 @@ def rf_updated_from_arg(argv=None):
         if str(arg).startswith("--updated-from="):
             return str(arg).split("=", 1)[1]
     return ""
+
+
+def rf_startup_folder_arg(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    for arg in args:
+        text = str(arg)
+        if text.startswith("--"):
+            continue
+        return text
+    return ""
+
+
+def rf_is_broad_folder(path):
+    """底稿文件夹护栏：拒绝盘符根、系统顶层目录、用户目录与常见大目录。"""
+    if not path:
+        return False
+    try:
+        full = os.path.normcase(os.path.abspath(os.path.expanduser(str(path)))).rstrip("\\/")
+        home = os.path.normcase(os.path.abspath(os.path.expanduser("~"))).rstrip("\\/")
+    except Exception:
+        return False
+    drive, tail = os.path.splitdrive(full)
+    parts = [p for p in tail.split("\\") if p]
+    if not parts or full == home:
+        return True
+    if len(parts) == 1 and parts[0] in (
+            "users", "用户", "program files", "program files (x86)",
+            "programdata", "windows", "system volume information",
+            "$recycle.bin", "recovery", "perflogs", "inetpub", "temp", "tmp"):
+        return True
+    base = parts[-1]
+    if any(base.startswith(name) for name in (
+            "onedrive", "dropbox", "google drive", "baidunetdisk", "百度网盘",
+            "nutstore", "坚果云", "weiyun", "腾讯微云", "iclouddrive")):
+        return True
+    home_parts = [p for p in os.path.splitdrive(home)[1].split("\\") if p]
+    if (len(parts) == len(home_parts) + 1 and full.startswith(home + os.sep)
+            and base in ("desktop", "桌面", "documents", "文档", "downloads", "下载",
+                         "pictures", "图片", "music", "音乐", "videos", "视频",
+                         "appdata", "favorites", "收藏夹", "links", "searches")):
+        return True
+    for key in ("OneDrive", "OneDriveConsumer", "OneDriveBusiness",
+                "DropBox", "Nutstore", "Baidunetdisk"):
+        env_path = os.environ.get(key)
+        if env_path:
+            env_full = os.path.normcase(os.path.abspath(env_path)).rstrip("\\/")
+            if full == env_full:
+                return True
+    return False
+
+
+def rf_broad_folder_message(path):
+    return ("「%s」属于盘符根 / 系统目录 / 云盘同步根等大目录。\n\n"
+            "请重新选择具体的底稿文件夹。" % path)
 
 
 def rf_launch_verified_exe(path, updated_from=""):
@@ -4463,10 +4662,25 @@ class RefilingApp:
                 "3. 选择归档好的「财报底稿」文件夹。\n\n"
                 "点「确定」后继续选择文件夹。",
                 parent=self.root)
-        path = filedialog.askdirectory(title="选择底稿文件夹", mustexist=True)
-        if not path:
+        while True:
+            path = filedialog.askdirectory(title="选择底稿文件夹", mustexist=True)
+            if not path:
+                return
+            if rf_is_broad_folder(path):
+                messagebox.showwarning(
+                    APP_NAME, rf_broad_folder_message(path), parent=self.root)
+                continue
+            self.apply_startup_folder(path)
             return
-        self.folder_var.set(os.path.normpath(path))
+
+    def apply_startup_folder(self, path):
+        """命令行参数指定目录时，复用手选后的初始化流程，跳过选目录弹窗。"""
+        norm = os.path.normpath(path)
+        if rf_is_broad_folder(norm):
+            messagebox.showwarning(
+                APP_NAME, rf_broad_folder_message(norm), parent=self.root)
+            return False
+        self.folder_var.set(norm)
         self.guide_title.configure(text="已选择：" + self.folder_var.get(), fg=self.TXT)
         self.guide_note.configure(
             text="点击「▶ 扫描链接」，或下方按钮直接打开清单")
@@ -4474,6 +4688,7 @@ class RefilingApp:
         self._offer_work_folder_before_scan(self.folder_var.get())
         self._refresh_extra_root_link()
         self.update_status()
+        return True
 
     def _refresh_extra_root_link(self):
         link = getattr(self, "extra_root_link", None)
@@ -5070,6 +5285,166 @@ class RefilingApp:
 
         add_tab("操作记录", rf_history_digest(text))
         add_tab("原始记录", rf_history_raw(text) if text.strip() else "（空）", colored=True)
+
+        def add_verify_tab():
+            page = tk.Frame(nb, bg=self.SURFACE)
+            nb.add(page, text="hash核验")
+
+            bar = tk.Frame(page, bg=self.SURFACE)
+            bar.pack(fill="x", padx=8, pady=(8, 4))
+            self._label(bar, "流水记录哈希 vs 附件夹实际哈希；不一致即文件被改动。").pack(side="left")
+            state_var = tk.StringVar(value="核对中…")
+            tk.Label(bar, textvariable=state_var, bg=self.SURFACE, fg=self.INFO_FG,
+                     font=(self.FONT, 9)).pack(side="right")
+
+            box = tk.Frame(page, bg=self.SURFACE)
+            box.pack(fill="both", expand=True, padx=8, pady=(0, 4))
+            cols = ("arch", "status", "ver", "recorded", "actual", "at", "cell")
+            tree = ttk.Treeview(box, columns=cols, show="headings", selectmode="browse",
+                                style="LC.Small.Treeview")
+            for key, title, width in (("arch", "附件名", 180), ("status", "结果", 72),
+                                      ("ver", "版本", 48), ("recorded", "记录哈希", 148),
+                                      ("actual", "实际哈希", 148), ("at", "登记时间", 132),
+                                      ("cell", "底稿位置", 180)):
+                tree.heading(key, text=title)
+                tree.column(key, width=width, anchor="w", stretch=(key in ("arch", "cell")))
+            vsb = ttk.Scrollbar(box, orient="vertical", command=tree.yview)
+            hsb = ttk.Scrollbar(box, orient="horizontal", command=tree.xview)
+            tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+            tree.grid(row=0, column=0, sticky="nsew")
+            vsb.grid(row=0, column=1, sticky="ns")
+            hsb.grid(row=1, column=0, sticky="ew")
+            box.rowconfigure(0, weight=1)
+            box.columnconfigure(0, weight=1)
+            for tag, color in (("bad", self.DANGER_FG), ("missing", self.WARN_FG),
+                               ("ok", self.OK_FG), ("none", self.TXT_DIM)):
+                tree.tag_configure(tag, foreground=color)
+
+            detail = scrolledtext.ScrolledText(
+                page, wrap="word", height=7, relief="flat", borderwidth=0,
+                bg=self.SURFACE, fg=self.TXT, font=(self.FONT, 9), padx=8, pady=5)
+            detail.pack(fill="x", padx=8, pady=(0, 4))
+            detail.configure(state="disabled")
+
+            foot = tk.Frame(page, bg=self.SURFACE)
+            foot.pack(fill="x", padx=8, pady=(0, 8))
+            rows_by_id = {}
+            current_rows = []
+
+            def show_detail(_e=None):
+                sel = tree.selection()
+                detail.configure(state="normal")
+                detail.delete("1.0", "end")
+                row = rows_by_id.get(sel[0]) if sel else None
+                if row:
+                    parts = [
+                        "附件：%s" % row["arch"],
+                        "核验结果：%s" % row["status"],
+                    ]
+                    advice = rf_verify_advice(row["status"])
+                    if advice:
+                        parts.append(advice)
+                    parts.extend([
+                        "归档版本：%s" % (("v%s" % row["ver"]) if row["ver"] not in ("", None) else "未记录"),
+                        "记录哈希（流水 new）：%s" % (row["recorded"] or "（空）"),
+                        "实际哈希（附件文件）：%s" % (row["actual"] or "（空）"),
+                        "文件路径：%s" % (row["path"] or "（附件夹未找到）"),
+                        "流水时间：%s" % row["at"].replace("T", " "),
+                        "底稿位置：%s" % (row["cell"] or "（未记录）"),
+                        "源文件：%s" % (row["src"] or "（未记录）"),
+                        "写入工具：%s" % (row["tool"] or "（未标注）"),
+                    ])
+                    detail.insert("end", "\n".join(parts))
+                detail.configure(state="disabled")
+
+            def copy_detail():
+                content = detail.get("1.0", "end").strip()
+                if not content:
+                    return
+                win.clipboard_clear()
+                win.clipboard_append(content)
+                self.log("已复制 hash核验 详情")
+
+            def export_report():
+                if not current_rows:
+                    return
+                default_name = "hash核验报告_%s.txt" % time.strftime("%Y%m%d_%H%M%S")
+                path = filedialog.asksaveasfilename(
+                    title="导出 hash核验报告", parent=win,
+                    initialdir=history_dir or None, initialfile=default_name,
+                    defaultextension=".txt", filetypes=[("文本文件", "*.txt")])
+                if not path:
+                    return
+                try:
+                    with open(path, "w", encoding="utf-8", newline="") as f:
+                        f.write(rf_verify_report_text(folder, current_rows))
+                    self.log("已导出 hash核验报告：" + path)
+                except OSError as exc:
+                    rf_show_error(win, "导出核验报告", exc)
+
+            self._outline_btn(foot, "重新核对", lambda: run_verify(), bold=True).pack(side="left")
+            self._outline_btn(foot, "复制详情", copy_detail).pack(side="left", padx=6)
+            self._outline_btn(foot, "导出报告", export_report).pack(side="left", padx=6)
+            tree.bind("<<TreeviewSelect>>", show_detail)
+
+            def fill(rows):
+                rows_by_id.clear()
+                current_rows[:] = rows
+                tree.delete(*tree.get_children())
+                counts = {}
+                for i, row in enumerate(rows):
+                    iid = str(i)
+                    rows_by_id[iid] = row
+                    counts[row["status"]] = counts.get(row["status"], 0) + 1
+                    tag = {"不一致": "bad", "缺失": "missing", "读取失败": "missing",
+                           "一致": "ok"}.get(row["status"], "none")
+                    ver = row["ver"]
+                    tree.insert("", "end", iid=iid, tags=(tag,), values=(
+                        row["arch"], row["status"],
+                        ("v%s" % ver) if ver not in ("", None) else "",
+                        rf_mask_hash(row["recorded"]), rf_mask_hash(row["actual"]),
+                        row["at"].replace("T", " "), row["cell"]))
+                state_var.set("共 %d 项：不一致 %d / 缺失 %d / 一致 %d / 其他 %d" % (
+                    len(rows), counts.get("不一致", 0), counts.get("缺失", 0),
+                    counts.get("一致", 0),
+                    len(rows) - counts.get("不一致", 0) - counts.get("缺失", 0)
+                    - counts.get("一致", 0)))
+                if rows:
+                    tree.selection_set("0")
+                    tree.focus("0")
+                show_detail()
+
+            def run_verify():
+                state_var.set("核对中…")
+                result = {"rows": None, "error": ""}
+
+                def work():
+                    try:
+                        result["rows"] = rf_history_verify(folder, text)
+                    except Exception as exc:
+                        result["error"] = str(exc)
+
+                def poll():
+                    if result["rows"] is None and not result["error"]:
+                        try:
+                            win.after(100, poll)
+                        except tk.TclError:
+                            return
+                        return
+                    if result["error"]:
+                        state_var.set("核对失败：" + result["error"])
+                        return
+                    fill(result["rows"])
+
+                start_bg(work)
+                try:
+                    win.after(100, poll)
+                except tk.TclError:
+                    pass
+
+            run_verify()
+
+        add_verify_tab()
 
         win.update_idletasks()
         w = max(560, min(980, self.root.winfo_width() - 40))
@@ -6248,6 +6623,19 @@ def main():
     updated_from = rf_updated_from_arg()
     if updated_from:
         app.log("已由旧版 v%s 更新而来。" % updated_from)
+    startup_folder = rf_startup_folder_arg()
+    if startup_folder:
+        if rf_is_broad_folder(startup_folder):
+            app.apply_startup_folder(startup_folder)
+        elif os.path.isdir(startup_folder):
+            if app.apply_startup_folder(startup_folder):
+                app.log("已按启动参数定位底稿文件夹。")
+        else:
+            messagebox.showwarning(
+                APP_NAME,
+                "启动参数指定的底稿文件夹不存在：\n" + startup_folder +
+                "\n\n请在界面中重新选择。",
+                parent=root)
     root.protocol("WM_DELETE_WINDOW", app.on_closing)
     root.after(600, app.silent_check_update)
     root.after(800, app.prompt_archivist)

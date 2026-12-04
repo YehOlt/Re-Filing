@@ -1,16 +1,22 @@
 # -*- coding: utf-8 -*-
 """Re-Filing — 审计底稿链接归集
 
-扫描 → 预览 → 备份 → 复制 → ZIP 部件级改写 → 校验 → 清单 → 回溯全链路。
+扫描 → 预览 → 复制 → ZIP 部件级改写 → 校验 → 清单；源文件记录留痕在 附件/_history。
 """
 
-import copy
+import base64
 import ctypes
 import hashlib
 import zipfile
 import shutil
 import json
+import queue
+import re
+import subprocess
+import threading
+import webbrowser
 from urllib.parse import urlparse, unquote, quote
+import urllib.request
 import os
 import sys
 import tempfile
@@ -30,8 +36,19 @@ try:
 except ImportError:
     comtypes = auto = None
 
-VERSION = "0.0.14"
+VERSION = "0.0.15"
 APP_NAME = "Re-Filing"
+
+# 发布页地址（工具栏「发布页」入口）。换仓库只改这一处。
+RELEASE_PAGE_URL = "https://github.com/YehOlt/Re-Filing/releases"
+_REPO_ROOT = RELEASE_PAGE_URL.rsplit("/releases", 1)[0]
+_API_ROOT = _REPO_ROOT.replace("github.com/", "api.github.com/repos/")
+MANIFEST_API = _API_ROOT + "/contents/update.json?ref=main"
+MANIFEST_RAW = _REPO_ROOT.replace(
+    "github.com/", "raw.githubusercontent.com/") + "/refs/heads/main/update.json"
+UPDATE_MAX_MANIFEST = 64 * 1024
+UPDATE_MAX_EXE = 200 * 1024 * 1024
+_PLACEHOLDER_SHA = "0" * 64
 
 
 # ---------- 工作区矩形（最大化用） ----------
@@ -212,10 +229,6 @@ OLD_EXT = {".doc", ".xls", ".xlsb", ".ppt"}
 SKIP_DIRS = {"_history"}
 ARCHIVE_DIR = "附件"
 COLLECTIBLE = {"ok", "renamed", "lan", "folder"}
-
-
-def rf_is_lan(path):
-    return str(path).startswith("\\\\") or bool(re.match(r"^//[^/]", str(path)))
 
 
 # ---------- Excel 占用检测与精确关闭（COM） ----------
@@ -947,6 +960,144 @@ def rf_history_append(history_dir, action, index, src, digest="", root=None):
     return record
 
 
+# ---------- 发布页与更新检查（同 BatchReplace 清单逻辑） ----------
+def rf_version_tuple(text):
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", str(text))
+    return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
+
+def rf_compare_versions(a, b):
+    """1 表示 a 更新，-1 更旧，0 相同。"""
+    ta, tb = rf_version_tuple(a), rf_version_tuple(b)
+    return (ta > tb) - (ta < tb)
+
+
+def rf_validate_manifest(m):
+    if not isinstance(m, dict):
+        raise ValueError("清单必须是 JSON 对象")
+    if rf_version_tuple(m.get("version")) == (0, 0, 0):
+        raise ValueError("清单 version 非法")
+    exe = m.get("exe")
+    if not isinstance(exe, str) or not exe.lower().endswith(".exe"):
+        raise ValueError("清单 exe 必须以 .exe 结尾")
+    if re.search(r"[\\/]", exe) or ".." in exe:
+        raise ValueError("清单 exe 不得含路径分隔或 ..")
+    if not re.search(r"[_-]v?(\d+\.\d+\.\d+)", exe, re.I):
+        raise ValueError("清单 exe 文件名必须含版本号")
+    sha = m.get("sha256")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+        raise ValueError("清单 sha256 必须是 64 位十六进制")
+    url = m.get("url")
+    if not isinstance(url, str) or not url:
+        raise ValueError("清单缺少 url")
+    size = m.get("size")
+    if size is not None and (isinstance(size, bool) or not isinstance(size, int) or size < 0):
+        raise ValueError("清单 size 必须是非负整数")
+    return m
+
+
+def rf_manifest_draft(m):
+    """占位清单只提示未发布，不进入下载流程。"""
+    return bool(m.get("draft")) or \
+        str(m.get("sha256", "")).lower() == _PLACEHOLDER_SHA or \
+        m.get("size") in (0, None)
+
+
+def rf_github_get(url, timeout=8, limit=None):
+    req = urllib.request.Request(url, headers={"User-Agent": "Re-Filing/%s" % VERSION})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(limit) if limit else resp.read()
+
+
+def rf_fetch_manifest(url=None, timeout=8):
+    """API contents 主路、raw 备胎；显式 url 时只打该地址。返回 (清单, 错误)。"""
+    targets = [url] if url else [MANIFEST_API, MANIFEST_RAW]
+    errors = []
+    for target in targets:
+        cap = UPDATE_MAX_MANIFEST * (2 if target == MANIFEST_API else 1)
+        try:
+            raw = rf_github_get(target, timeout, cap + 1)
+            if len(raw) > cap:
+                raise ValueError("清单异常大")
+            m = json.loads(raw.decode("utf-8"))
+            if isinstance(m, dict) and "version" not in m and "content" in m:
+                m = json.loads(base64.b64decode(m["content"]))
+            rf_validate_manifest(m)
+            return m, None
+        except Exception as exc:
+            errors.append(str(exc))
+    return None, "；".join(dict.fromkeys(errors))
+
+
+def rf_download_verified_exe(manifest, dest_dir, on_progress=None, timeout=30):
+    """下载到 .part，边下边验 MZ/大小，收尾验 SHA-256 后改回正式名。"""
+    name = manifest["exe"]
+    expected_sha = manifest["sha256"].lower()
+    expected_size = manifest.get("size")
+    part = os.path.join(dest_dir, name + ".part")
+    final = os.path.join(dest_dir, name)
+    url = manifest.get("url") or ""
+    if not url:
+        return None, "清单缺少下载地址"
+    host = (urlparse(url).hostname or "").lower()
+    if host not in ("127.0.0.1", "localhost") and not url.startswith("https://"):
+        return None, "下载地址必须是 https"
+    hasher = hashlib.sha256()
+    state = {"n": 0, "head": b"", "err": None}
+
+    def fail(reason):
+        if state["err"] is None:
+            state["err"] = reason
+
+    try:
+        os.makedirs(dest_dir, exist_ok=True)
+        req = urllib.request.Request(url, headers={"User-Agent": "Re-Filing/%s" % VERSION})
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(part, "wb") as out:
+            while True:
+                block = resp.read(256 * 1024)
+                if not block:
+                    break
+                if state["err"]:
+                    break
+                if len(state["head"]) < 2:
+                    state["head"] = (state["head"] + block[:2])[:2]
+                    if state["head"] != b"MZ":
+                        fail("下载内容不是 exe（缺少 MZ 魔数）")
+                        break
+                state["n"] += len(block)
+                if state["n"] > UPDATE_MAX_EXE:
+                    fail("文件超过大小上限")
+                    break
+                out.write(block)
+                hasher.update(block)
+                if on_progress:
+                    on_progress(state["n"], expected_size or -1)
+        if state["err"]:
+            return None, state["err"]
+        if expected_size is not None and state["n"] != expected_size:
+            return None, "大小与清单不符（收到 %d，清单 %s）" % (state["n"], expected_size)
+        if hasher.hexdigest() != expected_sha:
+            return None, "SHA-256 校验不符"
+        os.replace(part, final)
+        return final, None
+    except Exception as exc:
+        return None, str(exc)
+    finally:
+        if os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+
+
+def rf_launch_verified_exe(path):
+    try:
+        subprocess.Popen([path], close_fds=True)
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
+
 def rf_backup_files(doc_paths, history_dir, manifest, root=None):
     if not manifest:
         return
@@ -1540,7 +1691,7 @@ def rf_ledger_check(folder, idx=None):
 
 
 def rf_ledger_sync(folder, idx=None):
-    """检测并应用变更：内容被替换的源文件覆盖附件副本（旧副本先备份），改名更新路径。"""
+    """检测并应用变更：内容被替换的源文件覆盖附件副本（旧信息先留痕），改名更新路径。"""
     idx = rf_ledger_index(folder, idx)
     ledger, changes = rf_ledger_check(folder, idx)
     if not changes:
@@ -1718,13 +1869,9 @@ class RefilingApp:
         self.root.bind("<ButtonRelease-1>", self._edge_release)
 
         self.folder_var = tk.StringVar()
-        self.backup_var = tk.BooleanVar(value=True)
-        self.backup_path_var = tk.StringVar(value="附件\\_history")
         self.subdir_var = tk.BooleanVar(value=True)
-        self.copy_var = tk.BooleanVar(value=True)
         self.skip_web_var = tk.BooleanVar(value=True)
         self.keep_tip_var = tk.BooleanVar(value=True)
-        self.gather_dir_var = tk.StringVar(value="附件")
         self.link_type_var = tk.StringVar(value="全部文件链接")
         self.file_type_choices = ("docx", "xlsx", "pptx", "xlsm")
         self.file_type_on = {name: True for name in self.file_type_choices}
@@ -1756,12 +1903,10 @@ class RefilingApp:
         self.BG = "#CECECE"
         self.SURFACE = "#F8FAFC"
         self.PANEL = "#DDDDDD"
-        self.ZEBRA = "#F1F4F8"
         self.LINE = "#DDDDDD"
         self.BORDER = "#808080"
         self.HEAD_BG = "#D5DFE9"
         self.SEL_BG = "#DCE7F5"
-        self.HOVER_BG = "#E3EDF9"
         self.TXT = "#111111"
         self.TXT_DIM = "#555555"
         self.DANGER_FG = "#CC2222"
@@ -1870,7 +2015,6 @@ class RefilingApp:
         bar = tk.Frame(self.root, bg=self.BG, height=self.TITLEBAR_H)
         bar.pack(fill="x", side="top")
         bar.pack_propagate(False)
-        self._titlebar_frame = bar
         self._title_label = tk.Label(bar, text=f"{APP_NAME} v{VERSION}", bg=self.BG,
                                      fg=self.TXT_DIM, anchor="center")
         self._title_label.place(relx=0.5, rely=0.5, anchor="center")
@@ -2138,37 +2282,6 @@ class RefilingApp:
         repaint()
         return holder
 
-    def _make_radio(self, parent, text, var, value, command=None):
-        """自绘单选：Canvas 圆环 + 内点，整块可点。"""
-        holder = tk.Frame(parent, bg=parent.cget("bg"))
-        cv = tk.Canvas(holder, width=16, height=16, bg=parent.cget("bg"),
-                       highlightthickness=0, bd=0, cursor="hand2")
-        cv.pack(side="left")
-        lbl = tk.Label(holder, text=text, bg=parent.cget("bg"), fg=self.TXT, cursor="hand2")
-        lbl.pack(side="left", padx=(6, 0))
-
-        def repaint(*_a):
-            try:
-                cv.delete("all")
-                on = var.get() == value
-                cv.create_oval(1, 1, 15, 15, outline=self.ACCENT if on else self.BORDER,
-                               width=1, fill=self.SURFACE)
-                if on:
-                    cv.create_oval(5, 5, 11, 11, outline="", fill=self.ACCENT)
-            except tk.TclError:
-                pass
-
-        def pick(_e=None):
-            var.set(value)
-            if command is not None:
-                command()
-
-        for w in (cv, lbl):
-            w.bind("<Button-1>", pick)
-        var.trace_add("write", repaint)
-        repaint()
-        return holder
-
     def _round_button(self, parent, text, command, kind="outline", bold=False):
         f = self._btn_font(bold)
         cv = tk.Canvas(parent, height=self.BTN_H, bg=parent.cget("bg"),
@@ -2209,10 +2322,6 @@ class RefilingApp:
     def _accent_btn(self, parent, text, command):
         return self._round_button(parent, text, command, "accent", True)
 
-    def _set_enabled(self, btn, enabled):
-        btn._br_enabled = enabled
-        btn._br_repaint()
-
     def _label(self, parent, text, fg=None, font=None):
         return tk.Label(parent, text=text, bg=parent.cget("bg"),
                         fg=fg or self.TXT_DIM, font=font)
@@ -2231,6 +2340,10 @@ class RefilingApp:
         self.scan_btn = self._accent_btn(bar, "\u25b6  扫描链接", self.start_scan)
         self.scan_btn.pack(side="left", padx=2, pady=4)
 
+        self.page_btn = self._outline_btn(bar, "发布页", self.on_release_page)
+        self.page_btn.pack(side="right", padx=2, pady=5)
+        self.update_btn = self._outline_btn(bar, "检查更新", self.check_for_update)
+        self.update_btn.pack(side="right", padx=2, pady=5)
         self.settings_btn = self._outline_btn(bar, "设置", self.on_settings)
         self.settings_btn.pack(side="right", padx=(2, 8), pady=5)
         self.about_badge = self._make_badge(bar, "i", self.on_about)
@@ -2242,7 +2355,7 @@ class RefilingApp:
                        highlightthickness=0, bd=0, cursor="hand2")
         cv.create_oval(1, 1, 17, 17, outline=self.BORDER, fill=self.SURFACE)
         cv.create_text(9, 9, text=symbol, fill=self.TXT_DIM,
-                       font=(self.FONT, 9, "italic"))
+                       font=(self.FONT, 9, "bold"))
         cv.bind("<Button-1>", lambda _e: command())
         cv.bind("<Enter>", lambda _e: cv.configure(cursor="hand2"))
         return cv
@@ -2258,14 +2371,6 @@ class RefilingApp:
         self.open_btn = self._outline_btn(bar, "打开文件夹", self.open_folder)
         self.open_btn.pack(side="left", padx=(6, 10), pady=6)
 
-        self.backup_check = self._make_check(bar, "自动备份", self.backup_var,
-                                             self.update_status)
-        self.backup_check.pack(side="left", padx=(0, 6), pady=6)
-        self.backup_entry = ttk.Entry(bar, textvariable=self.backup_path_var,
-                                      style="LC.TEntry", width=14)
-        self.backup_entry.pack(side="left", pady=6)
-        self.rollback_btn = self._outline_btn(bar, "回溯", self.on_rollback)
-        self.rollback_btn.pack(side="left", padx=(6, 10), pady=6)
         tk.Frame(self.root, bg=self.LINE, height=1).pack(fill="x", side="top")
 
     # ---------- 主体：参数 / 过滤 / 引导 ----------
@@ -2285,15 +2390,6 @@ class RefilingApp:
 
         self._make_check(bar, "显示子目录底稿（范围外）", self.subdir_var).pack(
             side="left", padx=(10, 10), pady=4)
-        self.mode_var = tk.StringVar(value="copy")
-        self._make_radio(bar, "复制", self.mode_var, "copy",
-                         self.update_status).pack(side="left")
-        move = self._make_radio(bar, "移动", self.mode_var, "move", self.update_status)
-        move.pack(side="left", padx=(8, 0))
-        self.move_holder = move
-        self.move_note = self._label(bar, "（含局域网源文件时禁用）", self.BTN_OFF_FG,
-                                     self._note_font())
-        self.move_note.pack(side="left", padx=(2, 14))
         self._make_check(bar, "跳过网页/邮件链接", self.skip_web_var).pack(side="left")
         self._make_check(bar, "保留屏幕提示", self.keep_tip_var).pack(
             side="left", padx=(10, 8))
@@ -2308,8 +2404,11 @@ class RefilingApp:
                              "仅单元格链接", "仅断链")).pack(side="left")
         self._build_file_type_button(bar).pack(side="left", padx=(10, 0))
         self._label(bar, "归集目录").pack(side="left", padx=(10, 4))
-        ttk.Entry(bar, textvariable=self.gather_dir_var, style="LC.TEntry",
-                  width=5).pack(side="left", padx=(0, 10))
+        self.archive_link = tk.Label(bar, anchor="w", bg=self.PANEL,
+                                     fg=self.INFO_FG, font=(self.FONT, 9, "underline"),
+                                     cursor="hand2")
+        self.archive_link.bind("<Button-1>", lambda _e: self.open_archive_dir())
+        self.archive_link.pack(side="left", padx=(0, 10))
 
     # ---------- 文件类型：按钮 + 选择对话框 ----------
     def _build_file_type_button(self, parent):
@@ -3007,7 +3106,7 @@ class RefilingApp:
                     self.log("[断链修复] 台账同步失败：" + str(exc))
             self._refresh_after_repair(r)
         win.destroy()
-        self.log("[断链修复] %s → 附件\\%s（%d 处同源链接，源：%s，备份：%s）" %
+        self.log("[断链修复] %s → 附件\\%s（%d 处同源链接，源：%s，留痕：%s）" %
                  (row["display"], name, affected, path, info["history"]))
 
     def _apply_force_repoint(self, fname, row, path, win):
@@ -3113,10 +3212,6 @@ class RefilingApp:
         self.status_label = tk.Label(bar, text="待扫描", bg=self.BG, fg=self.DANGER_FG,
                                      anchor="w")
         self.status_label.pack(side="left", padx=10, pady=3)
-        self.backup_label = tk.Label(bar, text="", bg=self.BG, fg=self.INFO_FG, anchor="w")
-        self.backup_label.pack(side="left", padx=(0, 10), pady=3)
-        self.mode_label = tk.Label(bar, text="", bg=self.BG, fg=self.INFO_FG, anchor="w")
-        self.mode_label.pack(side="left", padx=(0, 10), pady=3)
         self.progress_canvas = tk.Canvas(bar, width=self.BAR_W, height=self.BAR_H,
                                          bg=self.BG, highlightthickness=0, bd=0)
         self.progress_canvas.pack(side="right", padx=10, pady=3)
@@ -3159,6 +3254,7 @@ class RefilingApp:
     def update_status(self):
         if not hasattr(self, "status_label"):
             return
+        self._refresh_archive_link()
         has_folder = bool(self.folder_var.get().strip())
         if has_folder:
             self.status_label.configure(text="已就绪", fg=self.INFO_FG)
@@ -3166,16 +3262,6 @@ class RefilingApp:
             self.status_label.configure(text="已扫描", fg=self.INFO_FG)
         else:
             self.status_label.configure(text="待扫描", fg=self.DANGER_FG)
-        if not self.backup_var.get():
-            self.backup_label.configure(text="备份关闭", fg=self.WARN_FG)
-        elif not self.backup_path_var.get().strip():
-            self.backup_label.configure(text="备份无路径", fg=self.DANGER_FG)
-        else:
-            self.backup_label.configure(text="备份开启", fg=self.INFO_FG)
-        move = self.mode_var.get() == "move"
-        self.mode_label.configure(text="当前：移动模式" if move else "当前：复制模式",
-                                  fg=(self.WARN_FG if move else self.INFO_FG))
-        self.move_note.configure(fg=(self.TXT_DIM if move else self.BTN_OFF_FG))
 
     # ---------- 动作 ----------
     def select_folder(self):
@@ -3197,6 +3283,29 @@ class RefilingApp:
             text="点击「▶ 扫描链接」，或下方按钮直接打开清单")
         self.log("底稿文件夹：" + self.folder_var.get())
         self.update_status()
+
+    def open_archive_dir(self):
+        root = self.folder_var.get().strip()
+        if not root or not os.path.isdir(root):
+            messagebox.showinfo(APP_NAME, "请先选择底稿文件夹。", parent=self.root)
+            return
+        path = os.path.join(root, ARCHIVE_DIR)
+        try:
+            os.makedirs(path, exist_ok=True)
+            os.startfile(path)
+        except Exception as exc:
+            self.log("[归集目录] 打开失败：" + str(exc))
+            messagebox.showerror(APP_NAME, "打开归集目录失败：\n" + str(exc),
+                                 parent=self.root)
+
+    def _refresh_archive_link(self):
+        if not hasattr(self, "archive_link"):
+            return
+        root = self.folder_var.get().strip()
+        path = os.path.join(root, ARCHIVE_DIR) if root else ""
+        self.archive_link.configure(
+            text=path or "请先选择底稿文件夹（归集目录固定为根目录下的「附件」）")
+        self.archive_link._archive_path = path
 
     def open_folder(self):
         path = self.folder_var.get().strip()
@@ -3262,7 +3371,6 @@ class RefilingApp:
         except Exception as exc:
             self.log("源文件记录检测失败：" + str(exc))
             return
-        self._ledger_changes = changes
         # 把台账比对结论写回清单行；源文件有变动的行开放勾选，供归集时同步
         marked = 0
         pending = 0
@@ -3294,11 +3402,6 @@ class RefilingApp:
         suffix = "，勾选后点「归集勾选」同步" if pending else ""
         self.log("源文件记录：%s检测到 %s（仅检测，未改动附件）%s。" %
                  (when + "时", "，".join(parts), suffix))
-    def on_rollback(self):
-        messagebox.showinfo(APP_NAME,
-                            "本版暂不实装回溯；归集前备份保留在：\n\n" +
-                            (self.backup_path_var.get() or "附件\\_history"),
-                            parent=self.root)
     def on_settings(self):
         messagebox.showinfo(APP_NAME, "设置面板将在后续版本接入。", parent=self.root)
 
@@ -3306,8 +3409,122 @@ class RefilingApp:
         messagebox.showinfo(
             f"关于 {APP_NAME}",
             f"{APP_NAME} v{VERSION}\n链接归集 · 审计底稿附件归档\n\n"
-            "本版已实装扫描、清单、备份、复制、改写与校验。\n"
-            "回溯功能留待后续版本。", parent=self.root)
+            "已实装扫描、清单、复制、改写与校验。\n"
+            "源文件记录留痕在 附件\\_history。", parent=self.root)
+
+    def on_release_page(self):
+        webbrowser.open(RELEASE_PAGE_URL)
+        self.log("已打开发布页：" + RELEASE_PAGE_URL)
+
+    def _ask_update_choice(self, latest):
+        """三选一：直接下载 / 发布页 / 暂不更新。"""
+        chosen = {"value": "skip"}
+        dlg = tk.Toplevel(self.root)
+        dlg.title("发现新版本")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        dlg.configure(bg=self.BG)
+
+        def close(choice):
+            chosen["value"] = choice
+            dlg.destroy()
+
+        page = tk.Frame(dlg, bg=self.BG)
+        page.pack(padx=20, pady=16, fill="x")
+        tk.Label(page, text="发现新版本 %s（当前 v%s）" % (latest, VERSION),
+                 bg=self.BG, fg=self.TXT, font=(self.FONT, 10, "bold")).pack(anchor="w")
+        tk.Label(page, text="选择处理方式：", bg=self.BG, fg=self.TXT_DIM,
+                 font=self._note_font()).pack(anchor="w", pady=(6, 12))
+        row = tk.Frame(page, bg=self.BG)
+        row.pack(fill="x")
+        self._outline_btn(row, "发布页", lambda: close("page")).pack(side="left")
+        self._accent_btn(row, "直接下载", lambda: close("download")).pack(
+            side="left", padx=8)
+        self._outline_btn(row, "暂不更新", lambda: close("skip")).pack(side="left")
+        dlg.protocol("WM_DELETE_WINDOW", lambda: close("skip"))
+        dlg.bind("<Escape>", lambda _e: close("skip"))
+        dlg.update_idletasks()
+        dlg.grab_set()
+        dlg.wait_window()
+        return chosen["value"]
+
+    def _handle_update_found(self, manifest, latest):
+        if rf_manifest_draft(manifest):
+            self.log("发现规划版本 %s，但该版本尚未发布。" % latest)
+            messagebox.showinfo(APP_NAME,
+                                "%s 尚未发布，暂不能下载。\n可前往发布页查看后续版本。" % latest,
+                                parent=self.root)
+            return
+        choice = self._ask_update_choice(latest)
+        if choice == "download":
+            self._download_and_launch(manifest, latest)
+        elif choice == "page":
+            target = manifest.get("page") or RELEASE_PAGE_URL
+            webbrowser.open(target)
+            self.log("已打开发布页：" + target)
+
+    def check_for_update(self):
+        self.log("检查更新：正在获取版本清单…")
+        box = queue.Queue()
+
+        def worker():
+            box.put(rf_fetch_manifest())
+
+        threading.Thread(target=worker, daemon=True).start()
+
+        def poll():
+            try:
+                manifest, err = box.get_nowait()
+            except queue.Empty:
+                self.root.after(100, poll)
+                return
+            if err:
+                self.log("检查更新失败：" + err)
+                return
+            latest = manifest["version"]
+            if rf_compare_versions(latest, VERSION) <= 0:
+                self.log("当前已是最新版 v%s。" % VERSION)
+                return
+            self.log("发现新版本 %s（当前 v%s）。" % (latest, VERSION))
+            self._handle_update_found(manifest, latest)
+
+        self.root.after(100, poll)
+
+    def _download_and_launch(self, manifest, latest):
+        box = queue.Queue()
+        exe_dir = os.path.dirname(os.path.abspath(
+            sys.executable if getattr(sys, "frozen", False) else __file__))
+
+        def worker():
+            def progress(done, total):
+                self.root.after(0, lambda: self.log(
+                    "更新下载：%d 字节%s" % (done, ("/%d" % total) if total > 0 else "")))
+            box.put(rf_download_verified_exe(manifest, exe_dir, on_progress=progress))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+        def poll():
+            try:
+                path, err = box.get_nowait()
+            except queue.Empty:
+                self.root.after(100, poll)
+                return
+            if err:
+                self.log("更新下载失败：" + err)
+                messagebox.showerror(APP_NAME, "更新下载失败：\n" + err, parent=self.root)
+                return
+            self.log("下载完成并通过校验：" + path)
+            ok, err = rf_launch_verified_exe(path)
+            if not ok:
+                messagebox.showerror(APP_NAME, "新版已下载但启动失败：\n" + err,
+                                     parent=self.root)
+                return
+            messagebox.showinfo(APP_NAME, "已启动新版本 %s；旧版即将退出。" % latest,
+                                parent=self.root)
+            self.on_closing()
+
+        self.root.after(100, poll)
+
     def on_closing(self):
         if self.preview_window is not None:
             try:
@@ -3675,10 +3892,6 @@ class RefilingApp:
 
     PICK_COL = {"显示名称": "#2", "附件名称": "#3"}
 
-    def _state_fg(self, state):
-        return {"ok": self.TXT, "merged": self.OK_FG, "warn": self.WARN_FG,
-                "normal": self.TXT_DIM, "broken": self.DANGER_FG}.get(state, "#8A8A8A")
-
     def _pick_name(self, iid, keep):
         row = self._row_state[iid]["row"]
         if row["state"] == "folder":
@@ -3982,7 +4195,7 @@ class RefilingApp:
                 except Exception as exc:
                     self.log("[改选源文件] 台账同步失败：" + str(exc))
             self._refresh_after_repair(r)
-        self.log("[改选源文件] → 附件\\%s（%d 处同源链接，源：%s，备份：%s）" %
+        self.log("[改选源文件] → 附件\\%s（%d 处同源链接，源：%s，留痕：%s）" %
                  (name, info.get("fixed", 1), path, info["history"]))
     def ensure_docs_closed(self, paths, action="归集"):
         """待写底稿被 Excel 打开时，给时间保存或按键直接关；返回是否可继续。
@@ -4226,7 +4439,7 @@ class RefilingApp:
                                 if i < len(rows):
                                     rows[i]["status"] = rr["status"]
                 self.log("附件目录：" + result["attach"])
-                self.log("备份目录：" + result["history"])
+                self.log("留痕目录：" + result["history"])
                 for item in result["renamed_sources"]:
                     self.log("源文件改名：" + item["src"] + " → " + item["result"])
             else:

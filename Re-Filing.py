@@ -38,7 +38,7 @@ try:
 except ImportError:
     comtypes = auto = None
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 APP_NAME = "Re-Filing"
 
 # 扫描进度：单例操作，用模块级快照跨后台线程与 UI 轮询传递。
@@ -4772,7 +4772,7 @@ class RefilingApp:
         box = tk.Frame(dlg, bg=self.SURFACE, highlightbackground="#D5D5D5",
                        highlightthickness=1)
         box.pack(fill="both", expand=True, padx=12, pady=12)
-        tk.Label(box, text="台账里发现多个疑似工作文件夹，请勾选一个：",
+        tk.Label(box, text="从台账或底稿链接中发现多个疑似工作文件夹，请勾选一个：",
                  bg=self.SURFACE, fg=self.TXT, font=(self.FONT, 10, "bold"),
                  anchor="w").pack(fill="x", padx=12, pady=(10, 4))
         tk.Label(box, text="用于 hash 比对的补充搜索路径；范围越宽耗时越长，都不合适可选「手工指定」。",

@@ -23,7 +23,7 @@ try:
 except ImportError:
     Image = ImageDraw = ImageTk = None
 
-VERSION = "0.0.3"
+VERSION = "0.0.4"
 APP_NAME = "Re-Filing"
 
 
@@ -2518,6 +2518,8 @@ class RefilingApp:
         self._report_ledger_changes(folder, "扫描")
         self._has_result = True
         self.update_status()
+        self.show_summary()
+        self.open_preview()
 
     def _report_ledger_changes(self, folder, when):
         try:
@@ -2538,8 +2540,6 @@ class RefilingApp:
                 parts.append("%s %d 项" % (label, counts[kind]))
         self.log("源文件记录：%s检测到 %s；归集时将按最新源文件同步归档副本。" %
                  (when + "时", "，".join(parts)))
-        self.show_summary()
-        self.open_preview()
     def on_rollback(self):
         messagebox.showinfo(APP_NAME,
                             "本版暂不实装回溯；归集前备份保留在：\n\n" +

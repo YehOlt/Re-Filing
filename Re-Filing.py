@@ -38,7 +38,7 @@ try:
 except ImportError:
     comtypes = auto = None
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 APP_NAME = "Re-Filing"
 
 # 扫描进度：单例操作，用模块级快照跨后台线程与 UI 轮询传递。
@@ -1924,6 +1924,15 @@ def rf_same_source(a, b):
     db = str(b.get("ledger_hash") or b.get("hash") or "").casefold()
     if da and db and da != db:
         return False
+    # 哈希相同即内容相同，无论文件名、目录是否一致，都按同一份处理。
+    if da and db:
+        return True
+    # 哈希不足（至少一边为空）时，两边都指向外部源文件却在不同目录，
+    # 同名也不是同源（甲公司/乙公司各一份明细账.xlsx）；归档行的源键落在
+    # 附件副本上，与源文件目录天然不同但确实同源，故排除。
+    if ka and kb and a.get("state") != "archived" and b.get("state") != "archived":
+        if os.path.dirname(ka) != os.path.dirname(kb):
+            return False
     na = os.path.basename(str(a.get("attach") or a.get("display") or "")).casefold()
     nb = os.path.basename(str(b.get("attach") or b.get("display") or "")).casefold()
     if na and na == nb:

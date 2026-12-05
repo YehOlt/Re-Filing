@@ -1,0 +1,11 @@
+venv*/
+build/
+dist/
+*.spec
+*.exe
+Re-Filing_v*/
+_*/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

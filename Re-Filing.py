@@ -50,7 +50,7 @@ except ImportError:
     shell = shellcon = None
     COM_AVAILABLE = False
 
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 APP_NAME = "Re-Filing"
 _RF_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
@@ -60,13 +60,19 @@ _IID_IDISPATCH = comtypes.GUID("{00020400-0000-0000-C000-000000000046}") if comt
 _oleacc = ctypes.windll.oleacc if sys.platform == "win32" else None
 _user32 = ctypes.windll.user32 if sys.platform == "win32" else None
 
-# 单实例唤起：第二个实例广播此消息后静默退出，由首个实例把窗口提到前台。
+# 单实例唤起：第二个实例定向发此消息后静默退出，由首个实例保持窗口在最前。
 _RF_WM_SHOW = 0x0400 + 78
 _GWLP_WNDPROC = -4
 _RF_SHOW_Q = queue.Queue()
 _LRESULT = ctypes.c_ssize_t
 _WNDPROC = ctypes.WINFUNCTYPE(_LRESULT, wintypes.HWND, wintypes.UINT,
                               wintypes.WPARAM, wintypes.LPARAM)
+_RF_ENUM_CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+_ASFW_ANY = 0xFFFFFFFF
+_HWND_TOPMOST = ctypes.c_void_p(-1)
+_HWND_NOTOPMOST = ctypes.c_void_p(-2)
+_SWP_NOSIZE, _SWP_NOMOVE, _SWP_SHOWWINDOW = 0x0001, 0x0002, 0x0040
+_SW_RESTORE = 9
 if _user32:
     _user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
     _user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
@@ -78,6 +84,113 @@ if _user32:
     _user32.CallWindowProcW.restype = ctypes.c_ssize_t
     _user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
                                      wintypes.WPARAM, wintypes.LPARAM]
+    _user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+    _user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+    _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.ShowWindow.restype = wintypes.BOOL
+    _user32.IsIconic.argtypes = [wintypes.HWND]
+    _user32.IsIconic.restype = wintypes.BOOL
+    _user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    _user32.BringWindowToTop.restype = wintypes.BOOL
+    _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    _user32.SetForegroundWindow.restype = wintypes.BOOL
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND,
+                                     ctypes.c_int, ctypes.c_int,
+                                     ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    _user32.SetWindowPos.restype = wintypes.BOOL
+    _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    _user32.GetWindowTextLengthW.restype = ctypes.c_int
+    _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR,
+                                       ctypes.c_int]
+    _user32.GetWindowTextW.restype = ctypes.c_int
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
+                                                 ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD,
+                                          wintypes.BOOL]
+    _user32.AttachThreadInput.restype = wintypes.BOOL
+    _user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    _user32.GetAncestor.restype = wintypes.HWND
+    ctypes.windll.kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+
+def rf_main_hwnd(root):
+    """取 Tk 顶层窗口的原生 HWND。"""
+    if not _user32 or os.name != "nt":
+        return None
+    try:
+        return _user32.GetAncestor(root.winfo_id(), 2) or None
+    except Exception:
+        return None
+
+
+def rf_find_existing_window():
+    """枚举已有主窗口，供第二个实例直接置前。"""
+    if not _user32:
+        return None
+    found = []
+
+    def cb(hwnd, _lp):
+        try:
+            n = _user32.GetWindowTextLengthW(hwnd)
+            if 0 < n < 128:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                _user32.GetWindowTextW(hwnd, buf, n + 1)
+                if buf.value.startswith(APP_NAME + " v"):
+                    found.append(hwnd)
+                    return False
+        except Exception:
+            pass
+        return True
+
+    try:
+        _user32.EnumWindows(_RF_ENUM_CB(cb), wintypes.LPARAM(0))
+    except Exception:
+        pass
+    return found[0] if found else None
+
+
+def rf_clear_topmost(hwnd):
+    """撤销短暂置顶，让窗口回到普通层。"""
+    if _user32 and hwnd:
+        try:
+            _user32.SetWindowPos(hwnd, _HWND_NOTOPMOST, 0, 0, 0, 0,
+                                 _SWP_NOMOVE | _SWP_NOSIZE | _SWP_SHOWWINDOW)
+        except Exception:
+            pass
+
+
+def rf_force_foreground(hwnd, hold=False):
+    """把窗口提到最前；hold 为真时保持置顶，由调用方延迟撤销。"""
+    if not _user32 or not hwnd or os.name != "nt":
+        return False
+    u = _user32
+    try:
+        if u.IsIconic(hwnd):
+            u.ShowWindow(hwnd, _SW_RESTORE)
+        u.SetWindowPos(hwnd, _HWND_TOPMOST, 0, 0, 0, 0,
+                       _SWP_NOMOVE | _SWP_NOSIZE | _SWP_SHOWWINDOW)
+        try:
+            fg = u.GetForegroundWindow()
+            tid_fg = u.GetWindowThreadProcessId(fg, None) if fg else 0
+            tid_me = ctypes.windll.kernel32.GetCurrentThreadId()
+            attached = bool(tid_fg) and tid_fg != tid_me
+            if attached:
+                u.AttachThreadInput(tid_me, tid_fg, True)
+            try:
+                u.BringWindowToTop(hwnd)
+                u.SetForegroundWindow(hwnd)
+            finally:
+                if attached:
+                    u.AttachThreadInput(tid_me, tid_fg, False)
+        finally:
+            if not hold:
+                rf_clear_topmost(hwnd)
+        return u.GetForegroundWindow() == hwnd
+    except Exception:
+        rf_clear_topmost(hwnd)
+        return False
 
 # 扫描进度：单例操作，用模块级快照跨后台线程与 UI 轮询传递。
 # 取消只在扫描期间挂 Event；其他调用 hash/遍历的代码不受影响。
@@ -1364,7 +1477,7 @@ _NOTE_LIGHT = {"BG": "#FFFFFF", "TXT": "#3E5149", "DIM": "#6B7A72", "LINE": "#E5
                "INFO": "#2563EB", "WARN": "#D97706", "ERROR": "#CC2222"}
 
 
-def rf_notice(parent, message, kind="info", title=None):
+def rf_notice(parent, message, kind="info", title=None, bold_words=None):
     """自绘只读提示窗（info/warning/error），替代系统原生消息框。"""
     kind = kind if kind in ("info", "warning", "error") else "info"
     color = {"info": _NOTE_LIGHT["INFO"], "warning": _NOTE_LIGHT["WARN"],
@@ -1387,9 +1500,42 @@ def rf_notice(parent, message, kind="info", title=None):
     tk.Label(head, text=title or APP_NAME, bg=_NOTE_LIGHT["BG"],
              fg=_NOTE_LIGHT["TXT"], font=("Segoe UI", 11, "bold"),
              anchor="w").pack(side="left", fill="x", expand=True)
-    tk.Label(box, text=message, bg=_NOTE_LIGHT["BG"], fg=_NOTE_LIGHT["TXT"],
-             font=("Segoe UI", 10), anchor="w", justify="left",
-             wraplength=620).pack(fill="x", padx=16, pady=(0, 12))
+    if bold_words:
+        used = set()
+        for line in message.split("\n"):
+            row = tk.Frame(box, bg=_NOTE_LIGHT["BG"])
+            row.pack(fill="x", padx=16)
+            if not line:
+                tk.Frame(row, bg=_NOTE_LIGHT["BG"], height=10).pack(fill="x")
+                continue
+            pos = 0
+            while pos < len(line):
+                hit = None
+                for word in bold_words:
+                    if word not in used and line.startswith(word, pos):
+                        hit = word
+                        used.add(word)
+                        break
+                if hit:
+                    tk.Label(row, text=hit, bg=_NOTE_LIGHT["BG"], fg=_NOTE_LIGHT["TXT"],
+                             font=("Segoe UI", 10, "bold")).pack(side="left")
+                    pos += len(hit)
+                else:
+                    nxt = len(line)
+                    for word in bold_words:
+                        if word in used:
+                            continue
+                        i = line.find(word, pos)
+                        if 0 <= i < nxt:
+                            nxt = i
+                    tk.Label(row, text=line[pos:nxt], bg=_NOTE_LIGHT["BG"],
+                             fg=_NOTE_LIGHT["TXT"], font=("Segoe UI", 10)).pack(side="left")
+                    pos = nxt
+        tk.Frame(box, bg=_NOTE_LIGHT["BG"], height=12).pack(fill="x")
+    else:
+        tk.Label(box, text=message, bg=_NOTE_LIGHT["BG"], fg=_NOTE_LIGHT["TXT"],
+                 font=("Segoe UI", 10), anchor="w", justify="left",
+                 wraplength=620).pack(fill="x", padx=16, pady=(0, 12))
     tk.Frame(box, bg=_NOTE_LIGHT["LINE"], height=1).pack(fill="x", padx=16)
     bf = tk.Frame(box, bg=_NOTE_LIGHT["BG"])
     bf.pack(fill="x", padx=16, pady=(8, 12))
@@ -2335,7 +2481,7 @@ def rf_take_over_older():
 
 
 def rf_acquire_single_instance():
-    """返回是否首个实例；非首个实例广播唤起已有窗口后静默退出。"""
+    """返回是否首个实例；非首个实例让权并置前已有窗口后静默退出。"""
     global _rf_mutex
     k32 = ctypes.windll.kernel32
     k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
@@ -2344,7 +2490,13 @@ def rf_acquire_single_instance():
     mutex = k32.CreateMutexW(None, False, _RF_MUTEX_NAME)
     if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         if _user32:
-            _user32.PostMessageW(0xFFFF, _RF_WM_SHOW, 0, 0)  # HWND_BROADCAST
+            # 本进程刚启动、持有前台权限：先让权，再自己把已有窗口提到最前，
+            # 否则后台实例调 SetForegroundWindow 会被系统拒绝，只闪任务栏。
+            _user32.AllowSetForegroundWindow(_ASFW_ANY)
+            hwnd = rf_find_existing_window()
+            if hwnd:
+                rf_force_foreground(hwnd)
+                _user32.PostMessageW(hwnd, _RF_WM_SHOW, 0, 0)
         return False
     _rf_mutex = mutex
     return True
@@ -4495,47 +4647,27 @@ class RefilingApp:
         if self._pre_min_geo:
             self.root.geometry(self._pre_min_geo)
 
-    def _activate_window(self):
-        if os.name != "nt":
+    def _activate_window(self, hold=False):
+        hwnd = rf_main_hwnd(self.root)
+        if not hwnd:
             return
         try:
-            user32 = ctypes.windll.user32
-            kernel32 = ctypes.windll.kernel32
-            user32.GetAncestor.restype = ctypes.c_void_p
-            user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-            hwnd = user32.GetAncestor(ctypes.c_void_p(self.root.winfo_id()), 2)
-            if not hwnd:
-                return
             self.root.focus_force()
-            user32.GetWindowThreadProcessId.restype = ctypes.c_uint32
-            fg = user32.GetForegroundWindow()
-            if fg == hwnd:
-                return
-            tid_fg = user32.GetWindowThreadProcessId(ctypes.c_void_p(fg), None)
-            tid_me = kernel32.GetCurrentThreadId()
-            attached = bool(tid_fg) and tid_fg != tid_me
-            if attached:
-                user32.AttachThreadInput(tid_me, tid_fg, True)
-            try:
-                user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
-            finally:
-                if attached:
-                    user32.AttachThreadInput(tid_me, tid_fg, False)
         except Exception:
             pass
+        rf_force_foreground(hwnd, hold)
+        if hold:
+            self.root.after(1800, lambda h=hwnd: rf_clear_topmost(h))
 
     def install_show_hook(self):
         """装单实例唤起钩子。回调只在队列留标记，由主线程 after 消费。"""
         if not _user32 or os.name != "nt":
             return
         try:
-            _user32.GetAncestor.restype = ctypes.c_void_p
-            _user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-            hwnd = _user32.GetAncestor(ctypes.c_void_p(self.root.winfo_id()), 2)
+            hwnd = rf_main_hwnd(self.root)
             if not hwnd:
                 return
-            self._old_wndproc = _user32.GetWindowLongPtrW(
-                ctypes.c_void_p(hwnd), _GWLP_WNDPROC)
+            self._old_wndproc = _user32.GetWindowLongPtrW(hwnd, _GWLP_WNDPROC)
             app = self
 
             def wndproc(h, msg, wp, lp):
@@ -4546,7 +4678,7 @@ class RefilingApp:
 
             self._show_wndproc = _WNDPROC(wndproc)
             _user32.SetWindowLongPtrW(
-                ctypes.c_void_p(hwnd), _GWLP_WNDPROC,
+                hwnd, _GWLP_WNDPROC,
                 ctypes.cast(self._show_wndproc, ctypes.c_void_p).value)
             self._poll_show_request()
         except Exception:
@@ -4560,7 +4692,7 @@ class RefilingApp:
                     if self.root.state() == "iconic":
                         self.root.deiconify()
                     self.root.lift()
-                    self._activate_window()
+                    self._activate_window(True)
                 except Exception:
                     pass
         finally:
@@ -6058,12 +6190,15 @@ class RefilingApp:
     def select_folder(self):
         if not getattr(self, "_folder_tip_shown", False):
             self._folder_tip_shown = True
-            rf_notice(self.root, "选择「财报底稿」文件夹前，请确认鼎信诺已按以下设置：\n\n"
-                "1. 系统配置 → 会计报表和实质性底稿：项目默认底稿格式设为 xlsx。\n"
-                "   若未提前设置，第2步保存格式选「Office2007以上」即可。\n"
-                "2. 底稿归档：勾选「保留 Excel 自带公式」，保存格式选「Office2007以上」。\n"
-                "3. 选择归档好的「财报底稿」文件夹。\n\n"
-                "点「确定」后继续选择文件夹。", kind="info")
+            rf_notice(self.root,
+                "请选择通过鼎信诺底稿归档导出的「财报底稿」文件夹。\n"
+                "导出时必须勾选「保留 Excel 自带公式」；不勾，链接会全部失效，一条都扫不到。\n\n"
+                "如果导出内容有低版本底稿，本工具可以帮助升级。\n\n"
+                "如果升级达不到预期，再回鼎信诺重新导出一次：\n"
+                "底稿归档时勾选「保留 Excel 自带公式」，保存格式选「Office2007以上」。\n"
+                "点「确定」后继续选择文件夹。",
+                kind="info",
+                bold_words=["「财报底稿」", "「保留 Excel 自带公式」"])
         while True:
             path = filedialog.askdirectory(title="选择底稿文件夹", mustexist=True)
             if not path:

@@ -50,7 +50,7 @@ except ImportError:
     shell = shellcon = None
     COM_AVAILABLE = False
 
-VERSION = "0.6.2"
+VERSION = "0.6.3"
 APP_NAME = "Re-Filing"
 _RF_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
@@ -1883,6 +1883,16 @@ def rf_operator_label():
     return name or account
 
 
+def rf_extra_root_key():
+    """补充位置的隔离键：操作者 + 机器名，换人或换电脑各读各的。"""
+    try:
+        import socket
+        host = socket.gethostname() or ""
+    except Exception:
+        host = ""
+    return "%s@%s" % (rf_operator_label(), host or "未知机器")
+
+
 def rf_log_arch_key(arch):
     """从人话附件名里取出干净的附件名，用于按附件追踪版本。"""
     s = str(arch or "").strip()
@@ -3377,24 +3387,33 @@ def rf_guess_work_folders(folder, scan_paths=None):
 
 
 def rf_extra_roots_load(folder):
-    """读取当前项目工作文件夹（补充搜索位置），只读。返回列表以兼容旧调用。"""
+    """读取当前操作者登记的实际项目工作文件夹，只读。返回列表兼容旧调用。
+
+    台账 extra_roots 为「操作者标识 → 路径」的映射，各人各读各的；
+    旧格式（裸字符串或列表）兼容读取，归到当前操作者名下。
+    """
     try:
         data = rf_ledger_load(folder)
     except Exception:
         return []
-    raw = data.get("extra_roots", []) or []
+    raw = data.get("extra_roots", {}) or {}
+    who = rf_extra_root_key()
     if isinstance(raw, str):
-        raw = [raw]
-    for item in raw:
-        if isinstance(item, str) and item.strip():
-            p = os.path.normpath(item.strip())
-            if os.path.isdir(p):
-                return [p]
+        raw = {who: raw}
+    elif isinstance(raw, list):
+        raw = {who: raw[0] if raw else ""}
+    if not isinstance(raw, dict):
+        return []
+    p = raw.get(who, "")
+    if isinstance(p, str) and p.strip():
+        p = os.path.normpath(p.strip())
+        if os.path.isdir(p):
+            return [p]
     return []
 
 
 def rf_extra_roots_save(folder, roots):
-    """用户主动指定当前项目工作文件夹时才写台账；扫描阶段不调用。只保留一个。
+    """按当前操作者保存实际项目工作文件夹，不动他人记录；扫描阶段不调用。
 
     大目录末级护栏：盘符根/系统目录/用户目录层/云盘同步根/桌面文档下载等
     一律拒绝；其下具体文件夹放行。
@@ -3407,7 +3426,17 @@ def rf_extra_roots_save(folder, roots):
             if not rf_is_broad_folder(p):
                 first = p
                 break
-    ledger["extra_roots"] = [first] if first else []
+    raw = ledger.get("extra_roots", {}) or {}
+    who = rf_extra_root_key()
+    if isinstance(raw, str):
+        raw = {who: raw}
+    elif isinstance(raw, list):
+        raw = {who: raw[0] if raw else ""}
+    if not isinstance(raw, dict):
+        raw = {}
+    if first:
+        raw[who] = first
+    ledger["extra_roots"] = raw
     rf_ledger_save(folder, ledger)
     return [first] if first else []
 
@@ -5002,17 +5031,19 @@ class RefilingApp:
                                      cursor="hand2")
         self.archive_link.bind("<Button-1>", lambda _e: self.open_archive_dir())
         self.archive_link.pack(side="left", padx=(0, 10))
-        tip_text = ("补充搜索位置 = 当前项目工作文件夹，用于找回被移动或改名但内容未变的源文件；"
+        tip_text = ("用于找回被移动或改名但内容未变的源文件；"
                     "范围越宽耗时越长，尽量填小；内容改了需手动重指。不选不影响运行。")
-        pos_label = self._label(bar, "补充位置")
+        pos_label = self._label(bar, "实际项目工作文件夹")
         pos_label.pack(side="left", padx=(4, 4))
         self._bind_tip(pos_label, tip_text)
         self.extra_root_link = tk.Label(bar, anchor="w", bg=self.PANEL,
-                                        fg=self.INFO_FG, font=(self.FONT, 9, "underline"),
-                                        cursor="hand2", text="未指定 · 点击设置")
-        self.extra_root_link.bind("<Button-1>", lambda _e: self.pick_extra_root())
-        self.extra_root_link.pack(side="left", padx=(0, 10))
+                                        fg=self.TXT, font=(self.FONT, 9),
+                                        text="（未指定）")
+        self.extra_root_link.pack(side="left", padx=(0, 6))
         self._bind_tip(self.extra_root_link, tip_text)
+        self.extra_root_btn = self._accent_btn(
+            bar, "指定实际工作文件夹", self.pick_extra_root)
+        self.extra_root_btn.pack(side="left", padx=(0, 10))
         self._refresh_extra_root_link()
 
     # ---------- 文件类型：按钮 + 选择对话框 ----------
@@ -5595,7 +5626,7 @@ class RefilingApp:
         self._repair_extra_roots = rf_extra_roots_load(scan_root) if scan_root else []
         er = tk.Frame(sec1, bg=self.SURFACE)
         er.pack(fill="x", padx=10, pady=(2, 2))
-        tk.Label(er, text="补充搜索位置", bg=self.SURFACE, fg=self.TXT_DIM,
+        tk.Label(er, text="实际项目工作文件夹", bg=self.SURFACE, fg=self.TXT_DIM,
                  font=(self.FONT, 9, "bold"), anchor="w").pack(fill="x")
         tk.Label(er, text="选你实际的项目工作文件夹：从这里移走或改名但内容未变的文件"
                          "（已登记 hash）可在这里找回；未登记 hash 只能列候选待核对。"
@@ -5643,7 +5674,7 @@ class RefilingApp:
         res_tree.tag_configure("uncheck", foreground=self.WARN_FG)
         res_tree.full_paths = {}
         res_tree.pack(fill="x", padx=10, pady=(2, 4))
-        tk.Label(r2, text="结果自动列出 · 添加/更改补充搜索位置后自动刷新 · 候选右键可定位",
+        tk.Label(r2, text="结果自动列出 · 添加/更改实际项目工作文件夹后自动刷新 · 候选右键可定位",
                  bg=self.SURFACE, fg=self.TXT_DIM,
                  font=self._note_font()).pack(side="left")
 
@@ -6239,191 +6270,38 @@ class RefilingApp:
         roots = rf_extra_roots_load(folder) if folder else []
         self._extra_root = roots
         self.extra_root_var = roots[0] if roots else ""
-        auto = [x for x in (getattr(self, "_auto_roots", []) or []) if os.path.isdir(x)]
-        if auto:
-            label = "本次候选 %d 处 · 仅本次使用" % len(auto)
-            if self.extra_root_var:
-                label += "（另有手工位置：" + os.path.basename(self.extra_root_var) + "）"
-            link.configure(text=label)
-        else:
-            link.configure(text=(self.extra_root_var or "未指定 · 点击设置"))
+        link.configure(text=(self.extra_root_var or "（未指定）"))
+        btn = getattr(self, "extra_root_btn", None)
+        if btn is not None:
+            want = "更改" if roots else "指定实际工作文件夹"
+            if getattr(btn, "_br_text", "") != want:
+                btn._br_text = want
+                btn._br_repaint()
 
-    def _offer_work_folder_before_scan(self, folder):
-        """选好底稿文件夹后、扫描前，推测工作文件夹供本次搜索（默认全勾、不写台账）。
-
-        自动候选每次重算，只存 self._auto_roots 内存；手工位置仍走台账单独维护。
-        """
+    def _provide_silent_roots_before_scan(self, folder):
+        """扫描前静默准备疑似位置，不弹窗：有实际文件夹就沿用，没有才用推测位置。"""
         self._auto_roots = []
         if not folder:
             return
+        if rf_extra_roots_load(folder):
+            return  # 当前操作者已有实际项目工作文件夹，直接沿用
         try:
             paths = rf_peek_link_paths(folder, self.subdir_var.get())
         except Exception:
             paths = []
-        candidates = rf_guess_work_folders(folder, paths)
-        if not candidates:
-            return
-        if len(candidates) == 1:
-            c = candidates[0]
-            yes = messagebox.askyesno(
-                APP_NAME,
-                "从底稿链接中推测出一个疑似工作文件夹：\n\n" + c +
-                "\n\n这只是推测路径，可能不是真正的附件目录。是否用于本次搜索？\n"
-                "（勾选只用于本次、不保存；若不是实际文件夹，选「否」后在\n"
-                "主界面「补充位置」手工指定——那里选的会保存到台账，下次扫描继续用。）",
-                parent=self.root)
-            chosen = [c] if yes else []
-        else:
-            chosen = self._choose_work_folder_dialog(candidates, multi=True)
-            if chosen == "__cancel__":
-                chosen = []
-            elif chosen is None:  # 手工指定交给主界面入口
-                chosen = []
-        if chosen is None:  # 点「手工指定」：当场弹目录框并写台账，替换旧位置
-            self._manual_extra_root(folder)
-            return
-        chosen = [x for x in (chosen or []) if isinstance(x, str)]
-        self._auto_roots = chosen
-        self.log("本次扫描的自动候选位置：%s（仅本次使用，不保存）" %
-                 ("、".join(chosen) if chosen else "未选择"))
-
-    def _manual_extra_root(self, folder):
-        """扫描前候选框点「手工指定」：弹目录框，写台账替换旧位置。"""
-        start = getattr(self, "extra_root_var", "") or folder
-        if not start or not os.path.isdir(start):
-            start = os.path.expanduser("~")
-        d = filedialog.askdirectory(
-            title="选择当前项目工作文件夹（补充搜索位置）", initialdir=start,
-            parent=self.root)
-        if not d:
-            return
-        d = os.path.normpath(d)
-        if folder and os.path.isdir(folder):
-            roots = rf_extra_roots_save(folder, [d])
-        else:
-            roots = [d] if not rf_is_broad_folder(d) else []
-        if not roots:
-            return
-        self._extra_root = roots
-        self.extra_root_var = d
-        self._refresh_extra_root_link()
-        self.log("补充搜索位置改为：" + d + "（手工指定，替换原位置）")
+        self._auto_roots = rf_guess_work_folders(folder, paths)
+        if self._auto_roots:
+            self.log("本次扫描的疑似位置：%s（仅本次使用）" %
+                     "、".join(self._auto_roots))
 
     def _pick_work_folder(self, folder, initial=""):
-        """从台账推测工作文件夹并让用户确认；无候选或选「否」则手工指定。
-
-        返回选中的绝对路径；用户取消返回 None。
-        """
-        candidates = rf_guess_work_folders(folder) if folder else []
-        chosen = None
-        if len(candidates) == 1:
-            c = candidates[0]
-            if messagebox.askyesno(
-                    APP_NAME,
-                    "从台账源文件路径中推测出一个疑似工作文件夹：\n\n" + c +
-                    "\n\n这只是推测路径，可能不是真正的附件目录。是否设为补充搜索位置？\n"
-                    "（若不对或不全，选「否」后手工指定实际存放附件的文件夹。）",
-                    parent=self.root):
-                chosen = c
-        elif len(candidates) > 1:
-            chosen = self._choose_work_folder_dialog(candidates, multi=False)
-            if chosen == "__cancel__":
-                return None
-        if chosen is not None:
-            return os.path.normpath(chosen)
-
-        start = initial or (candidates[0] if candidates else folder)
+        """弹目录框，由用户自己指定实际项目工作文件夹；取消返回 None。"""
+        start = initial or folder
         if not start or not os.path.isdir(start):
             start = os.path.expanduser("~")
         d = filedialog.askdirectory(
-            title="选择当前项目工作文件夹（补充搜索位置，可选）", initialdir=start)
+            title="选择实际项目工作文件夹", initialdir=start)
         return os.path.normpath(d) if d else None
-
-    def _choose_work_folder_dialog(self, candidates, multi=True):
-        """多个候选对话框。multi=True 默认全勾可多选（本次搜索用），返回列表；
-        multi=False 单选（手工指定入口用），返回单个路径。
-        点「手工指定」返回 None，取消返回 "__cancel__"。
-        """
-        dlg = tk.Toplevel(self.root)
-        dlg.title(APP_NAME + " · 选择工作文件夹")
-        dlg.configure(bg=self.BG)
-        dlg.transient(self.root)
-        dlg.resizable(False, False)
-        box = tk.Frame(dlg, bg=self.SURFACE, highlightbackground="#D5D5D5",
-                       highlightthickness=1)
-        box.pack(fill="both", expand=True, padx=12, pady=12)
-        tk.Label(box, text="从台账或底稿链接中推测出以下疑似工作文件夹：",
-                 bg=self.SURFACE, fg=self.TXT, font=(self.FONT, 10, "bold"),
-                 anchor="w").pack(fill="x", padx=12, pady=(10, 4))
-        if multi:
-            segments = [
-                ("这些位置从底稿链接与台账的源路径推测，用于找回断链附件，", False),
-                ("建议全勾", True),
-                ("；勾选的只用于本次搜索，不保存。\n"
-                 "不对或不全，点「手工指定」另选文件夹——选中的会保存到台账，下次扫描继续用。\n"
-                 "范围越大越慢。", False),
-            ]
-        else:
-            segments = [
-                ("这些位置从底稿链接与台账的源路径推测，用于找回断链附件，", False),
-                ("建议保留", True),
-                ("；选中的只用于本次搜索，不保存。\n"
-                 "不对或不全，点「手工指定」另选——选中的会保存到台账，下次继续用。", False),
-            ]
-        hint_box = tk.Text(box, height=4 if multi else 3, bg=self.SURFACE,
-                           fg=self.TXT_DIM, font=self._note_font(), relief="flat",
-                           bd=0, highlightthickness=0, wrap="word", padx=0, pady=0,
-                           cursor="arrow")
-        bold_font = self._note_font().copy()
-        bold_font.configure(weight="bold")
-        hint_box.tag_configure("strong", font=bold_font, foreground=self.TXT_DIM)
-        for text, strong in segments:
-            hint_box.insert("end", text, ("strong",) if strong else ())
-        hint_box.configure(state="disabled")
-        hint_box.pack(fill="x", padx=12)
-        vvars = []
-        if multi:
-            for c in candidates:
-                v = tk.BooleanVar(value=True)  # 默认全勾
-                vvars.append((c, v))
-                tk.Checkbutton(box, text=c, variable=v, bg=self.SURFACE,
-                               fg=self.TXT, anchor="w", justify="left",
-                               font=self._note_font(), selectcolor=self.SURFACE,
-                               activebackground=self.SURFACE).pack(fill="x", padx=16, pady=2)
-        else:
-            pick = tk.StringVar(value=candidates[0])
-            for c in candidates:
-                tk.Radiobutton(box, text=c, variable=pick, value=c, bg=self.SURFACE,
-                               fg=self.TXT, anchor="w", justify="left",
-                               font=self._note_font(), selectcolor=self.SURFACE,
-                               activebackground=self.SURFACE).pack(fill="x", padx=16, pady=2)
-        result = {"value": None}
-        bf = tk.Frame(box, bg=self.SURFACE)
-        bf.pack(fill="x", padx=12, pady=(10, 12))
-
-        def finish(v):
-            result["value"] = v
-            dlg.destroy()
-
-        self._outline_btn(bf, "手工指定", lambda: finish(None)).pack(side="left")
-        self._outline_btn(bf, "取消", lambda: finish("__cancel__")).pack(side="left", padx=6)
-        def confirm():
-            if multi:
-                finish([c for c, v in vvars if v.get()])
-            else:
-                finish(pick.get())
-        self._accent_btn(bf, "确定", confirm).pack(side="right")
-        dlg.protocol("WM_DELETE_WINDOW", lambda: finish("__cancel__"))
-        dlg.bind("<Escape>", lambda _e: finish("__cancel__"))
-        dlg.update_idletasks()
-        w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
-        x = self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2
-        y = self.root.winfo_rooty() + (self.root.winfo_height() - h) // 3
-        dlg.geometry("%dx%d+%d+%d" % (w, h, x, y))
-        dlg.grab_set()
-        dlg.focus_force()
-        self.root.wait_window(dlg)
-        return result["value"]
 
     def _ask_upgrade_before_scan(self, items):
         """扫描前确认：升级后继续扫描，或跳过。返回 "upgrade" / "skip"。"""
@@ -6494,52 +6372,14 @@ class RefilingApp:
         return result["value"]
 
     def pick_extra_root(self):
-        """主界面「补充位置」入口。
-
-        推测出的候选与扫描前一致：默认全勾、只用于本次搜索、不写台账；
-        点「手工指定」才打开目录框，仍只留一个并写台账（替换旧的）。
-        """
+        """主界面入口：只弹目录框让用户自己指定实际工作文件夹。"""
         folder = getattr(self, "_scan_folder", "") or self.folder_var.get().strip()
         initial = self.extra_root_var if getattr(self, "extra_root_var", "") else folder
-        candidates = []
-        if folder and os.path.isdir(folder):
-            try:
-                paths = rf_peek_link_paths(folder, self.subdir_var.get())
-            except Exception:
-                paths = []
-            candidates = rf_guess_work_folders(folder, paths)
-        if candidates:
-            if len(candidates) == 1:
-                c = candidates[0]
-                yes = messagebox.askyesno(
-                    APP_NAME,
-                    "从台账或底稿链接中推测出一个疑似工作文件夹：\n\n" + c +
-                    "\n\n这只是推测路径，可能不是真正的附件目录。是否用于本次搜索？\n"
-                    "（勾选只用于本次、不保存；若不是实际文件夹，选「否」后手工指定，"
-                    "选中的会保存到台账，下次扫描继续用。）",
-                    parent=self.root)
-                if yes:
-                    self._auto_roots = [c]
-                    self._refresh_extra_root_link()
-                    self.log("本次搜索的候选位置：" + c + "（仅本次使用，不保存）")
-                    return
-            else:
-                chosen = self._choose_work_folder_dialog(candidates, multi=True)
-                if chosen == "__cancel__":
-                    return
-                if chosen is not None:
-                    chosen = [x for x in chosen if isinstance(x, str)]
-                    self._auto_roots = chosen
-                    self._refresh_extra_root_link()
-                    self.log("本次搜索的候选位置：%s（仅本次使用，不保存）" %
-                             ("、".join(chosen) if chosen else "未选择"))
-                    return
-            # 单候选选「否」或多候选点「手工指定」：继续走目录框
         start = initial if initial and os.path.isdir(initial) else folder
         if not start or not os.path.isdir(start):
             start = os.path.expanduser("~")
         d = filedialog.askdirectory(
-            title="选择当前项目工作文件夹（补充搜索位置，可选）", initialdir=start)
+            title="选择实际项目工作文件夹", initialdir=start)
         if not d:
             return
         d = os.path.normpath(d)
@@ -6554,7 +6394,7 @@ class RefilingApp:
         self._extra_root = roots
         self.extra_root_var = d
         self._refresh_extra_root_link()
-        self.log("补充搜索位置改为：" + d + "（手工指定，替换原位置）")
+        self.log("实际项目工作文件夹改为：" + d + "（仅更新你自己的位置）")
 
     def open_archive_dir(self):
         root = self.folder_var.get().strip()
@@ -6621,7 +6461,7 @@ class RefilingApp:
         self._scanning = True
         self._scan_stopping = False
         self.log("底稿文件夹：" + folder)
-        self._offer_work_folder_before_scan(folder)
+        self._provide_silent_roots_before_scan(folder)
         # 扫描前预检：只数文件名，不读内容、不起 COM
         self._upgrade_items = []
         try:
@@ -6690,7 +6530,7 @@ class RefilingApp:
                     raise RFScanCancelled()
                 # D 规则：先找回一轮（候选 + 默认位置），再统计缺口
                 _rf_trace("SCAN_STEP", s="rf_recover_broken_rows")
-                rf_scan_tick(phase="在候选位置找回断链源文件", indeterminate=True,
+                rf_scan_tick(phase="在疑似位置找回断链源文件", indeterminate=True,
                              reason="只查找，不改动任何文件")
                 recovered, similar, remaining = rf_recover_broken_rows(
                     folder, data, extra_roots=_RF_SCAN.get("roots"))
@@ -6749,18 +6589,17 @@ class RefilingApp:
                  font=self._note_font(), anchor="w", justify="left", wraplength=628).pack(fill="x", padx=16, pady=(4, 0))
         rf = tk.Frame(box, bg=self.SURFACE)
         rf.pack(fill="x", padx=16, pady=(8, 0))
-        tk.Label(rf, text="补充搜索位置", bg=self.SURFACE, fg=self.TXT,
+        tk.Label(rf, text="实际项目工作文件夹", bg=self.SURFACE, fg=self.TXT,
                  font=(self.FONT, 10, "bold"), anchor="w").pack(fill="x")
         tk.Label(rf, text="源文件被移动或改名后内容未变时，在这个范围内找回；范围越宽耗时越长。内容改了找不到，需手动重指。",
                  bg=self.SURFACE, fg=self.TXT_DIM, font=self._note_font(),
                  anchor="w", justify="left", wraplength=628).pack(fill="x", pady=(2, 0))
         rr = tk.Frame(rf, bg=self.SURFACE)
         rr.pack(fill="x", pady=(4, 0))
-        self._scan_root_var = tk.StringVar(value="（未指定 · 在主界面设置项目工作文件夹）")
+        self._scan_root_var = tk.StringVar(value="（未指定 · 请在主界面指定实际工作文件夹）")
         tk.Label(rr, textvariable=self._scan_root_var, bg=self.SURFACE, fg=self.TXT,
                  font=self._note_font(), anchor="w", justify="left",
-                 wraplength=520).pack(side="left", fill="x", expand=True)
-        self._outline_btn(rr, "更改", self._change_scan_root).pack(side="right", padx=(6, 0))
+                 wraplength=520).pack(fill="x")
         self._refresh_scan_root()
         self._scan_bar = ttk.Progressbar(box, mode="determinate", maximum=100, value=0)
         self._scan_bar.pack(fill="x", padx=16, pady=(12, 4))
@@ -6794,23 +6633,7 @@ class RefilingApp:
         if var is None:
             return
         roots = getattr(self, "_scan_extra_roots", []) or []
-        var.set(roots[0] if roots else "（未指定 · 点「更改」或在主界面设置项目工作文件夹）")
-
-    def _change_scan_root(self):
-        folder = getattr(self, "_scan_folder", "") or os.path.expanduser("~")
-        initial = (getattr(self, "_scan_extra_roots", []) or [folder])[0]
-        if not os.path.isdir(initial):
-            initial = folder
-        d = self._pick_work_folder(folder, initial)
-        if not d:
-            return
-        roots = [d]
-        self._scan_extra_roots = roots
-        if _RF_SCAN.get("folder"):
-            rf_extra_roots_save(_RF_SCAN["folder"], roots)
-        _RF_SCAN["roots"] = list(roots)
-        self._refresh_scan_root()
-        self.log("补充搜索位置改为：" + d + "（仅移动/改名且内容未变；范围越宽耗时越长）")
+        var.set(roots[0] if roots else "（未指定 · 请在主界面指定实际工作文件夹）")
 
     def _maybe_rerun_with_extra_roots(self):
         if _RF_SCAN.get("rerun"):
@@ -6909,7 +6732,7 @@ class RefilingApp:
     def _ask_missing_source_supplement(self, lines, similar=0):
         """自绘缺口弹窗：数字高亮 + 逐条清单 + 跳过/手工指定，返回是否手工指定。"""
         win = tk.Toplevel(self.root)
-        win.title(APP_NAME + " · 补充搜索位置")
+        win.title(APP_NAME + " · 实际项目工作文件夹")
         win.configure(bg=self.BG)
         win.transient(self.root)
         win.resizable(False, False)
@@ -6918,11 +6741,11 @@ class RefilingApp:
         box.pack(fill="both", expand=True, padx=12, pady=12)
         pad = {"padx": 16, "fill": "x"}
 
-        tk.Label(box, text="补充搜索位置", bg=self.SURFACE, fg=self.TXT,
+        tk.Label(box, text="实际项目工作文件夹", bg=self.SURFACE, fg=self.TXT,
                  font=(self.FONT, 12, "bold"), anchor="w").pack(**pad, pady=(14, 8))
         intro = tk.Frame(box, bg=self.SURFACE)
         intro.pack(**pad)
-        tk.Label(intro, text="已在默认位置和候选位置中找回能找到的源文件。仍有 ",
+        tk.Label(intro, text="已在默认位置和疑似位置中找回能找到的源文件。仍有 ",
                  bg=self.SURFACE, fg=self.TXT, font=self._note_font(),
                  anchor="w").pack(side="left")
         n = tk.Label(intro, text=str(len(lines)), bg="#FBE9CC", fg=self.WARN_FG,
@@ -6986,15 +6809,18 @@ class RefilingApp:
         recovered = state.get("recovered") or 0
         similar = state.get("similar") or 0
         if recovered:
-            self.log("本次在候选/默认位置找回断链源文件 %d 条（只做标记，未改盘）。" % recovered)
+            self.log("本次在疑似位置/默认位置找回断链源文件 %d 条（只做标记，未改盘）。" % recovered)
         if similar:
-            self.log("候选位置发现 %d 条名称相近文件，仅标待校验、未自动改写；请在主界面核对后自行修复。" % similar)
+            self.log("疑似位置发现 %d 条名称相近文件，仅标待校验、未自动改写；请在主界面核对后自行修复。" % similar)
         if not remaining_rows:
             if similar:
-                self.log("这些相近待校验行已列入处理结果，不再要求补充搜索位置。")
+                self.log("这些相近待校验行已列入处理结果，不再要求指定实际项目工作文件夹。")
             return
 
         folder = state.get("folder", "")
+        if folder and rf_extra_roots_load(folder):
+            self.log("当前操作者已有实际项目工作文件夹，跳过补充引导；断链行可双击修复。")
+            return
         lines = ["%s · %s → %s" % (fn, r.get("cell") or "（未知单元格）",
                                   r.get("attach") or "（未知文件）")
                  for fn, r in remaining_rows]
@@ -7004,7 +6830,7 @@ class RefilingApp:
             return
 
         start = folder if folder and os.path.isdir(folder) else os.path.expanduser("~")
-        d = filedialog.askdirectory(title="手工指定工作文件夹（补充搜索位置）",
+        d = filedialog.askdirectory(title="手工指定实际项目工作文件夹",
                                     initialdir=start)
         if not d:
             return
@@ -7012,14 +6838,15 @@ class RefilingApp:
         if rf_is_broad_folder(d):
             rf_notice(self.root, rf_broad_folder_message(d), kind="info")
             return
-        roots = rf_extra_roots_save(folder, [d])  # 手工只留一个，替换旧的
+        roots = rf_extra_roots_save(folder, [d])  # 只存当前操作者名下
         self._extra_root = roots
         self.extra_root_var = d
         self._refresh_extra_root_link()
-        self.log("补充搜索位置改为：" + d + "（替换原手工位置）")
-
-        # 只用新位置增量并入扫描时的索引，放后台线程并显示进度，避免界面无响应
-        self._run_supplement_search(state, remaining_rows, d)
+        self.log("实际项目工作文件夹已添加：" + d + "（仅当前操作者）")
+        rf_notice(self.root,
+                  "已添加：" + d + "\n请再次点击「扫描链接」，用新位置重新查找源文件。",
+                  kind="info", title="实际项目工作文件夹已添加")
+        return
 
     def _open_supp_progress(self, root):
         """补充搜索进度窗：只显示进度，不提供停止（后台只读且很快）。"""
@@ -7490,6 +7317,7 @@ class RefilingApp:
         self.archivist_btn._br_text = name or "归档人"
         self.archivist_btn._br_repaint()
         self.log("归档人：" + (name or "未指定（日志写电脑用户名）"))
+        self._refresh_extra_root_link()
 
     def prompt_archivist(self):
         """启动时若未指定归档人，建议填写一次；跳过则下次启动再问。"""

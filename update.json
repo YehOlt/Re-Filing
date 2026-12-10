@@ -1,0 +1,9 @@
+{
+  "version": "1.0.0",
+  "page": "https://github.com/YehOlt/Re-Filing/releases/tag/v1.0.0",
+  "exe": "Re-Filing_v1.0.0.exe",
+  "sha256": "2f498f89270b236943fdf683352df95a49540b65ea7b5af36cf827fce9d0d803",
+  "size": 4284416,
+  "url": "https://github.com/YehOlt/Re-Filing/releases/download/v1.0.0/Re-Filing_v1.0.0.exe",
+  "min_supported_version": "0.8.4.0"
+}

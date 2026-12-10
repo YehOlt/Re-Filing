@@ -1,0 +1,18 @@
+# 本仓库只作分发通道：README、CHANGELOG、LICENSE、update.json、当版升级日志；exe 走 Release 附件。
+*.py
+requirements*.txt
+
+# 构建产物
+venv*/
+build/
+dist/
+*.spec
+*.exe
+Re-Filing_v*/
+_*/
+__pycache__/
+*.pyc
+
+# 系统垃圾
+.DS_Store
+Thumbs.db
